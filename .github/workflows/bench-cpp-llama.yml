@@ -385,6 +385,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
+      TAUT_BINARY_CDN_URL: ${{ vars.TAUT_BINARY_CDN_URL }}
+      TAUT_PREFER_SERVER_BINARY: ${{ vars.TAUT_BINARY_CDN_URL == '' && '1' || '0' }}
       TAUT_GITHUB_RELEASES_URL: https://github.com/taut-sh/testing-faster-github-action-cache/releases
       RUST_LOG: taut_daemon=info,taut_composefs=info,taut_fuse=info
       TAUT_DAEMON_LOG_FILE: /tmp/tautd-bench.log
