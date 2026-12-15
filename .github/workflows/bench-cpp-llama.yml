@@ -22,16 +22,17 @@ on:
         type: string
         default: "bench-cpp-llama-v1-"
       server_url:
-        description: "Strata server HTTPS URL"
-        required: true
+        description: "Taut server HTTPS URL (defaults to repo var TAUT_SERVER_URL)"
+        required: false
         type: string
+        default: "https://taut-server.taut-sh.workers.dev"
       llama_sha:
         description: "Pinned ggml-org/llama.cpp commit SHA"
         required: false
         type: string
         default: "c1d374661d60cfe7c5902daa29324c1c70aa4b1a"
-      strata_mtime_mode:
-        description: "Strata Git-OID mtime normalization mode"
+      taut_mtime_mode:
+        description: "Taut Git-OID mtime normalization mode"
         required: false
         type: choice
         default: "clean-dirs"
@@ -92,10 +93,10 @@ jobs:
       - name: Apply incremental edit
         if: inputs.phase == 'warm-incremental'
         run: |
-          printf '\nextern "C" const char * strata_bench_touch_adapter() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-adapter.cpp
-          printf '\nextern "C" const char * strata_bench_touch_hparams() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-hparams.cpp
-          git -C llama config user.name "Strata Bench"
-          git -C llama config user.email "bench@strata.sh"
+          printf '\nextern "C" const char * taut_bench_touch_adapter() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-adapter.cpp
+          printf '\nextern "C" const char * taut_bench_touch_hparams() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-hparams.cpp
+          git -C llama config user.name "Taut Bench"
+          git -C llama config user.email "bench@taut.sh"
           git -C llama add src/llama-adapter.cpp src/llama-hparams.cpp
           git -C llama commit -m "bench: incremental edit ${{ inputs.cache_key }}"
 
@@ -231,10 +232,10 @@ jobs:
       - name: Apply incremental edit
         if: inputs.phase == 'warm-incremental'
         run: |
-          printf '\nextern "C" const char * strata_bench_touch_adapter() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-adapter.cpp
-          printf '\nextern "C" const char * strata_bench_touch_hparams() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-hparams.cpp
-          git -C llama config user.name "Strata Bench"
-          git -C llama config user.email "bench@strata.sh"
+          printf '\nextern "C" const char * taut_bench_touch_adapter() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-adapter.cpp
+          printf '\nextern "C" const char * taut_bench_touch_hparams() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-hparams.cpp
+          git -C llama config user.name "Taut Bench"
+          git -C llama config user.email "bench@taut.sh"
           git -C llama add src/llama-adapter.cpp src/llama-hparams.cpp
           git -C llama commit -m "bench: incremental edit ${{ inputs.cache_key }}"
 
@@ -379,14 +380,14 @@ jobs:
               print(f'MEM snap={i}: Avail={mi.get("MemAvailable",0):.0f} MiB, Cached={mi.get("Cached",0):.0f} MiB, Dirty={mi.get("Dirty",0):.1f} MiB, Shmem={mi.get("Shmem",0):.0f} MiB, SwapUsed={mi.get("SwapTotal",0)-mi.get("SwapFree",0):.0f} MiB')
           PYEOF
 
-  strata:
-    name: Strata (composefs + R2)
+  taut:
+    name: Taut (composefs + R2)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      STRATA_GITHUB_RELEASES_URL: https://github.com/boazberman/testing-faster-github-action-cache/releases
-      RUST_LOG: strata_daemon=info,strata_composefs=info,strata_fuse=info
-      STRATA_DAEMON_LOG_FILE: /tmp/stratad-bench.log
+      TAUT_GITHUB_RELEASES_URL: https://github.com/taut-sh/testing-faster-github-action-cache/releases
+      RUST_LOG: taut_daemon=info,taut_composefs=info,taut_fuse=info
+      TAUT_DAEMON_LOG_FILE: /tmp/tautd-bench.log
     steps:
       - name: Checkout ggml-org/llama.cpp
         uses: actions/checkout@v4
@@ -412,10 +413,10 @@ jobs:
       - name: Apply incremental edit
         if: inputs.phase == 'warm-incremental'
         run: |
-          printf '\nextern "C" const char * strata_bench_touch_adapter() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-adapter.cpp
-          printf '\nextern "C" const char * strata_bench_touch_hparams() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-hparams.cpp
-          git -C llama config user.name "Strata Bench"
-          git -C llama config user.email "bench@strata.sh"
+          printf '\nextern "C" const char * taut_bench_touch_adapter() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-adapter.cpp
+          printf '\nextern "C" const char * taut_bench_touch_hparams() { return "%s"; }\n' "${{ inputs.cache_key }}" >> llama/src/llama-hparams.cpp
+          git -C llama config user.name "Taut Bench"
+          git -C llama config user.email "bench@taut.sh"
           git -C llama add src/llama-adapter.cpp src/llama-hparams.cpp
           git -C llama commit -m "bench: incremental edit ${{ inputs.cache_key }}"
 
@@ -424,28 +425,28 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ninja-build ccache libssl-dev
 
-      - name: Strata Cache
-        uses: boazberman/testing-faster-github-action-cache/.github/actions/strata@main
+      - name: Taut Cache
+        uses: taut-sh/testing-faster-github-action-cache/.github/actions/taut@main
         with:
-          server-url: ${{ inputs.server_url }}
+          server-url: ${{ inputs.server_url || vars.TAUT_SERVER_URL || 'https://taut-server.taut-sh.workers.dev' }}
           key: ${{ inputs.cache_key }}
           restore-keys: ${{ inputs.restore_prefix }}
           backend-mode: composefs
-          normalize-git-mtimes: ${{ inputs.strata_mtime_mode }}
+          normalize-git-mtimes: ${{ inputs.taut_mtime_mode }}
           ram-cache-ratio: '0.0625'
           path: |
             /home/runner/.ccache
             ${{ github.workspace }}/llama/build
 
-      - name: Verify Strata mount
+      - name: Verify Taut mount
         run: |
           cp /proc/net/dev /tmp/bench_snap_1.net
           cp /proc/diskstats /tmp/bench_snap_1.disk
           cp /proc/meminfo /tmp/bench_snap_1.mem
           mount | grep -E 'overlay|erofs|fuse|llama/build|\.ccache' || true
           ls -ld /home/runner/.ccache llama/build || true
-          sudo bash -c 'shopt -s nullglob; du -sh /dev/shm/strata_ram_* /tmp/strata_cas_*/ram /tmp/strata_cas_*/disk /tmp/strata_cas_*/frame_spill /tmp/strata_cas_*/upper_* /tmp/strata_cas_*/work_* /tmp/strata_cas_*/*.erofs 2>/dev/null || true'
-          ps -C stratad -o pid,rss,vsz,comm --no-headers || true
+          sudo bash -c 'shopt -s nullglob; du -sh /dev/shm/taut_ram_* /tmp/taut_cas_*/ram /tmp/taut_cas_*/disk /tmp/taut_cas_*/frame_spill /tmp/taut_cas_*/upper_* /tmp/taut_cas_*/work_* /tmp/taut_cas_*/*.erofs 2>/dev/null || true'
+          ps -C tautd -o pid,rss,vsz,comm --no-headers || true
           stat -c '%.9Y %n' llama/src/llama-adapter.cpp llama/src/llama-hparams.cpp llama/CMakeLists.txt llama/build/build.ninja 2>/dev/null || true
 
       - name: CMake configure
@@ -511,7 +512,7 @@ jobs:
           n = [parse_net(f'/tmp/bench_snap_{i}.net') for i in range(3)]
           d = [parse_disk(f'/tmp/bench_snap_{i}.disk') for i in range(3)]
           m = [parse_mem(f'/tmp/bench_snap_{i}.mem') for i in range(3)]
-          for label, a, b in [('0->1 Setup+StrataPreMain', 0, 1), ('1->2 Build', 1, 2)]:
+          for label, a, b in [('0->1 Setup+TautPreMain', 0, 1), ('1->2 Build', 1, 2)]:
               for k in sorted(n[b]):
                   irx = max(0, n[b][k][0] - n[a].get(k, (0,0))[0]) / 1048576.0
                   itx = max(0, n[b][k][1] - n[a].get(k, (0,0))[1]) / 1048576.0
@@ -529,19 +530,19 @@ jobs:
               mi = m[i]
               print(f'MEM snap={i}: Avail={mi.get("MemAvailable",0):.0f} MiB, Cached={mi.get("Cached",0):.0f} MiB, Dirty={mi.get("Dirty",0):.1f} MiB, Shmem={mi.get("Shmem",0):.0f} MiB, SwapUsed={mi.get("SwapTotal",0)-mi.get("SwapFree",0):.0f} MiB')
           PYEOF
-          echo "=== Strata cache_dir, frame_spill, VmRSS & shm usage ==="
-          sudo bash -c 'shopt -s nullglob; du -sh /dev/shm/strata_ram_* /tmp/strata_cas_*/ram /tmp/strata_cas_*/disk /tmp/strata_cas_*/frame_spill /tmp/strata_cas_*/upper_* /tmp/strata_cas_*/work_* /tmp/strata_cas_*/*.erofs 2>/dev/null || true'
-          ps -C stratad -o pid,rss,vsz,comm --no-headers || true
-          sudo find /tmp/strata_cas_* -maxdepth 2 -type d -name 'upper_*' -exec sh -c 'echo "upperdir $1 files=$(find "$1" -type f | wc -l) bytes=$(du -sb "$1" | cut -f1)"' _ {} \; 2>/dev/null || true
-          STRATAD_BIN=$(find /opt/hostedtoolcache/stratad /home/runner/work/_temp /tmp -maxdepth 4 -name stratad -type f -executable 2>/dev/null | head -n 1 || true)
-          SOCK_PATH=$(ls /tmp/s_*.sock 2>/dev/null | head -n 1 || true)
-          if [ -n "$STRATAD_BIN" ] && [ -n "$SOCK_PATH" ]; then
-            sudo "$STRATAD_BIN" --json --socket "$SOCK_PATH" status || true
+          echo "=== Taut cache_dir, frame_spill, VmRSS & shm usage ==="
+          sudo bash -c 'shopt -s nullglob; du -sh /dev/shm/taut_ram_* /tmp/taut_cas_*/ram /tmp/taut_cas_*/disk /tmp/taut_cas_*/frame_spill /tmp/taut_cas_*/upper_* /tmp/taut_cas_*/work_* /tmp/taut_cas_*/*.erofs 2>/dev/null || true'
+          ps -C tautd -o pid,rss,vsz,comm --no-headers || true
+          sudo find /tmp/taut_cas_* -maxdepth 2 -type d -name 'upper_*' -exec sh -c 'echo "upperdir $1 files=$(find "$1" -type f | wc -l) bytes=$(du -sb "$1" | cut -f1)"' _ {} \; 2>/dev/null || true
+          TAUTD_BIN=$(find /opt/hostedtoolcache/tautd /home/runner/work/_temp /tmp -maxdepth 4 -name tautd -type f -executable 2>/dev/null | head -n 1 || true)
+          SOCK_PATH=$(find /tmp -maxdepth 1 -name 's_*.sock' 2>/dev/null | head -n 1 || true)
+          if [ -n "$TAUTD_BIN" ] && [ -n "$SOCK_PATH" ]; then
+            sudo "$TAUTD_BIN" --json --socket "$SOCK_PATH" status || true
           fi
-          echo "=== stratad-bench.log (key events) ==="
-          sudo grep -E 'TwoTierCache initialized|PSI|Restored Git-OID|Captured Git-OID|prewarm|lease|spill|Demand-triggered|RAM cache budget|total_ram_budget|volatile|tier0_events|tier1_events|Pre-warmer schedule|two_stage|Stage-2|delta_bytes|error|WARN' /tmp/stratad-bench.log 2>/dev/null | tail -n 80 || true
-          echo "=== stratad-bench.log (last 120 lines) ==="
-          sudo tail -n 120 /tmp/stratad-bench.log 2>/dev/null || true
+          echo "=== tautd-bench.log (key events) ==="
+          sudo grep -E 'TwoTierCache initialized|PSI|Restored Git-OID|Captured Git-OID|prewarm|lease|spill|Demand-triggered|RAM cache budget|total_ram_budget|volatile|tier0_events|tier1_events|Pre-warmer schedule|two_stage|Stage-2|delta_bytes|error|WARN' /tmp/tautd-bench.log 2>/dev/null | tail -n 80 || true
+          echo "=== tautd-bench.log (last 120 lines) ==="
+          sudo tail -n 120 /tmp/tautd-bench.log 2>/dev/null || true
 
       - name: Mark job status on failure
         if: failure()

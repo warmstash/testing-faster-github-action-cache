@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare GitHub Actions benchmark runs (Baseline vs. Strata) with per-step diffs."""
+"""Compare GitHub Actions benchmark runs (Baseline vs. Taut) with per-step diffs."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ import sys
 from datetime import datetime
 
 
-DEFAULT_REPO = "boazberman/testing-faster-github-action-cache"
+DEFAULT_REPO = "taut-sh/testing-faster-github-action-cache"
 
 
 def parse_ts(ts: str | None) -> datetime | None:
@@ -34,7 +34,8 @@ def fetch_jobs(repo: str, run_id: str) -> dict:
     jobs = {}
     for job in data.get("jobs", []):
         name = job.get("name", "")
-        key = "baseline" if "baseline" in name.lower() else "strata" if "strata" in name.lower() else name
+        low = name.lower()
+        key = "baseline" if "baseline" in low else "taut" if ("taut" in low or "strata" in low) else name
         steps = []
         for s in job.get("steps", []):
             steps.append(
@@ -62,8 +63,8 @@ def canonical_bucket(step_name: str) -> str:
         return "Set up job"
     if low == "complete job":
         return "Complete job"
-    if low == "pre strata cache":
-        return "Cache Pre (Strata)"
+    if low in ("pre taut cache", "pre strata cache"):
+        return "Cache Pre (Taut)"
     if "checkout" in low:
         return "Post Checkout" if low.startswith("post ") else "Checkout"
     if "apply incremental edit" in low:
@@ -72,11 +73,11 @@ def canonical_bucket(step_name: str) -> str:
         return "Install Rust"
     if "install linux dependencies" in low:
         return "Install Linux dependencies"
-    if low in ("rust cache (swatinem)", "strata cache"):
+    if low in ("rust cache (swatinem)", "taut cache", "strata cache"):
         return "Cache Restore / Mount"
-    if low == "verify strata mount":
-        return "Verify Strata mount"
-    if low in ("post rust cache (swatinem)", "post strata cache"):
+    if low in ("verify taut mount", "verify strata mount"):
+        return "Verify Taut mount"
+    if low in ("post rust cache (swatinem)", "post taut cache", "post strata cache"):
         return "Cache Save / Post"
     if low.startswith("post "):
         return "Post Cleanup (other)"
@@ -91,21 +92,21 @@ def bucket_totals(steps: list[dict]) -> dict[str, float]:
     return totals
 
 
-def fmt_delta(base_s: float, strata_s: float) -> tuple[str, str]:
-    diff = strata_s - base_s
+def fmt_delta(base_s: float, taut_s: float) -> tuple[str, str]:
+    diff = taut_s - base_s
     sign = "+" if diff > 0 else ""
-    pct = ((strata_s - base_s) / base_s * 100.0) if base_s > 0 else 0.0
+    pct = ((taut_s - base_s) / base_s * 100.0) if base_s > 0 else 0.0
     pct_sign = "+" if pct > 0 else ""
-    speedup = f"{base_s / strata_s:.2f}x" if strata_s > 0 and base_s > 0 else "—"
+    speedup = f"{base_s / taut_s:.2f}x" if taut_s > 0 and base_s > 0 else "—"
     return f"{sign}{diff:.1f}s ({pct_sign}{pct:.1f}%)", speedup
 
 
 def render_phase(phase_label: str, run_id: str, jobs: dict) -> list[str]:
     lines = [f"## Phase: {phase_label} (Run `{run_id}`)", ""]
     base = jobs.get("baseline")
-    strata = jobs.get("strata")
-    if not base or not strata:
-        lines.append(f"Missing baseline or strata job in run {run_id}: found {list(jobs.keys())}")
+    taut = jobs.get("taut")
+    if not base or not taut:
+        lines.append(f"Missing baseline or taut job in run {run_id}: found {list(jobs.keys())}")
         lines.append("")
         return lines
 
@@ -113,24 +114,24 @@ def render_phase(phase_label: str, run_id: str, jobs: dict) -> list[str]:
         f"- **Baseline (`{base['name']}`):** `{base['conclusion']}` — **{base['duration_s']:.1f}s** ({base['duration_s']/60:.2f}m)"
     )
     lines.append(
-        f"- **Strata (`{strata['name']}`):** `{strata['conclusion']}` — **{strata['duration_s']:.1f}s** ({strata['duration_s']/60:.2f}m)"
+        f"- **Taut (`{taut['name']}`):** `{taut['conclusion']}` — **{taut['duration_s']:.1f}s** ({taut['duration_s']/60:.2f}m)"
     )
-    overall_diff, overall_speedup = fmt_delta(base["duration_s"], strata["duration_s"])
+    overall_diff, overall_speedup = fmt_delta(base["duration_s"], taut["duration_s"])
     lines.append(f"- **Overall Wall-Clock Diff:** `{overall_diff}` | **Speedup:** `{overall_speedup}`")
     lines.append("")
 
     base_b = bucket_totals(base["steps"])
-    strata_b = bucket_totals(strata["steps"])
+    taut_b = bucket_totals(taut["steps"])
 
     ordered_buckets = [
         "Set up job",
-        "Cache Pre (Strata)",
+        "Cache Pre (Taut)",
         "Checkout",
         "Apply incremental edit",
         "Install Rust",
         "Install Linux dependencies",
         "Cache Restore / Mount",
-        "Verify Strata mount",
+        "Verify Taut mount",
         "test tauri-utils",
         "run acl-tests",
         "test tauri",
@@ -141,36 +142,36 @@ def render_phase(phase_label: str, run_id: str, jobs: dict) -> list[str]:
         "Post Cleanup (other)",
         "Complete job",
     ]
-    for k in list(base_b.keys()) + list(strata_b.keys()):
+    for k in list(base_b.keys()) + list(taut_b.keys()):
         if k not in ordered_buckets:
             ordered_buckets.append(k)
 
     lines.append("### Aligned Per-Step Comparison")
     lines.append("")
-    lines.append("| Step / Phase | Baseline (s) | Strata (s) | Diff (Strata - Base) | Speedup |")
+    lines.append("| Step / Phase | Baseline (s) | Taut (s) | Diff (Taut - Base) | Speedup |")
     lines.append("| :--- | ---: | ---: | ---: | ---: |")
 
     for b in ordered_buckets:
-        if b not in base_b and b not in strata_b:
+        if b not in base_b and b not in taut_b:
             continue
         bs = base_b.get(b, 0.0)
-        ss = strata_b.get(b, 0.0)
-        diff_str, spd = fmt_delta(bs, ss)
-        lines.append(f"| {b} | {bs:.1f}s | {ss:.1f}s | {diff_str} | {spd} |")
+        ts = taut_b.get(b, 0.0)
+        diff_str, spd = fmt_delta(bs, ts)
+        lines.append(f"| {b} | {bs:.1f}s | {ts:.1f}s | {diff_str} | {spd} |")
 
     base_cache_total = base_b.get("Cache Restore / Mount", 0.0) + base_b.get("Cache Save / Post", 0.0)
-    strata_cache_total = (
-        strata_b.get("Cache Pre (Strata)", 0.0)
-        + strata_b.get("Cache Restore / Mount", 0.0)
-        + strata_b.get("Cache Save / Post", 0.0)
+    taut_cache_total = (
+        taut_b.get("Cache Pre (Taut)", 0.0)
+        + taut_b.get("Cache Restore / Mount", 0.0)
+        + taut_b.get("Cache Save / Post", 0.0)
     )
-    cache_diff, cache_spd = fmt_delta(base_cache_total, strata_cache_total)
+    cache_diff, cache_spd = fmt_delta(base_cache_total, taut_cache_total)
     lines.append(
-        f"| **Total Cache Lifecycle (Pre + Restore/Mount + Save/Post)** | **{base_cache_total:.1f}s** | **{strata_cache_total:.1f}s** | **{cache_diff}** | **{cache_spd}** |"
+        f"| **Total Cache Lifecycle (Pre + Restore/Mount + Save/Post)** | **{base_cache_total:.1f}s** | **{taut_cache_total:.1f}s** | **{cache_diff}** | **{cache_spd}** |"
     )
-    overall_d, overall_s = fmt_delta(base["duration_s"], strata["duration_s"])
+    overall_d, overall_s = fmt_delta(base["duration_s"], taut["duration_s"])
     lines.append(
-        f"| **Total Job Wall-Clock** | **{base['duration_s']:.1f}s** | **{strata['duration_s']:.1f}s** | **{overall_d}** | **{overall_s}** |"
+        f"| **Total Job Wall-Clock** | **{base['duration_s']:.1f}s** | **{taut['duration_s']:.1f}s** | **{overall_d}** | **{overall_s}** |"
     )
     lines.append("")
 
@@ -181,8 +182,8 @@ def render_phase(phase_label: str, run_id: str, jobs: dict) -> list[str]:
     for s in base["steps"]:
         lines.append(f"- `{s['name']}`: {s['duration_s']:.1f}s ({s['conclusion']})")
     lines.append("")
-    lines.append("**Strata raw steps:**")
-    for s in strata["steps"]:
+    lines.append("**Taut raw steps:**")
+    for s in taut["steps"]:
         lines.append(f"- `{s['name']}`: {s['duration_s']:.1f}s ({s['conclusion']})")
     lines.append("")
     lines.append("</details>")
@@ -191,7 +192,7 @@ def render_phase(phase_label: str, run_id: str, jobs: dict) -> list[str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compare baseline vs Strata benchmark runs.")
+    parser = argparse.ArgumentParser(description="Compare baseline vs Taut benchmark runs.")
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--cold", required=True, help="Cold seed run ID")
     parser.add_argument("--warm-clean", required=True, help="Warm clean run ID")
@@ -212,7 +213,7 @@ def main() -> int:
         "",
         "## Summary Across Phases",
         "",
-        "| Phase | Baseline Total | Strata Total | Overall Diff | Overall Speedup | Baseline Cache Steps | Strata Cache Steps | Cache Speedup |",
+        "| Phase | Baseline Total | Taut Total | Overall Diff | Overall Speedup | Baseline Cache Steps | Taut Cache Steps | Cache Speedup |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
@@ -220,20 +221,20 @@ def main() -> int:
     for label, run_id in phases:
         jobs = fetch_jobs(args.repo, run_id)
         base = jobs.get("baseline")
-        strata = jobs.get("strata")
-        if base and strata:
-            od, os_ = fmt_delta(base["duration_s"], strata["duration_s"])
+        taut = jobs.get("taut")
+        if base and taut:
+            od, os_ = fmt_delta(base["duration_s"], taut["duration_s"])
             bb = bucket_totals(base["steps"])
-            sb = bucket_totals(strata["steps"])
+            tb = bucket_totals(taut["steps"])
             bc = bb.get("Cache Restore / Mount", 0.0) + bb.get("Cache Save / Post", 0.0)
-            sc = (
-                sb.get("Cache Pre (Strata)", 0.0)
-                + sb.get("Cache Restore / Mount", 0.0)
-                + sb.get("Cache Save / Post", 0.0)
+            tc = (
+                tb.get("Cache Pre (Taut)", 0.0)
+                + tb.get("Cache Restore / Mount", 0.0)
+                + tb.get("Cache Save / Post", 0.0)
             )
-            cd, cs = fmt_delta(bc, sc)
+            cd, cs = fmt_delta(bc, tc)
             all_lines.append(
-                f"| {label} | {base['duration_s']:.1f}s | {strata['duration_s']:.1f}s | {od} | {os_} | {bc:.1f}s | {sc:.1f}s | {cs} |"
+                f"| {label} | {base['duration_s']:.1f}s | {taut['duration_s']:.1f}s | {od} | {os_} | {bc:.1f}s | {tc:.1f}s | {cs} |"
             )
         phase_outputs.extend(render_phase(label, run_id, jobs))
 

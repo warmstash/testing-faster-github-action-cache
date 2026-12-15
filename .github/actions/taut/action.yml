@@ -1,6 +1,6 @@
-name: 'Strata Cache'
+name: 'Taut Cache'
 description: 'Zero-Wait Kernel-Native Copy-on-Write GitHub Actions Cache Engine'
-author: 'Strata Team'
+author: 'Taut Team'
 
 inputs:
   path:
@@ -26,14 +26,14 @@ inputs:
     description: 'Rolling branch slot identifier for MVCC continuous cache lines (e.g., target-main)'
     required: false
   server-url:
-    description: 'Strata Edge PoP or strata-server base URL'
+    description: 'Taut Edge PoP or taut-server base URL'
     required: false
     default: 'http://127.0.0.1:8080'
   oidc-token:
     description: 'GitHub Actions OIDC JWT token (automatically acquired if omitted and id-token: write is permitted)'
     required: false
   backend-mode:
-    description: 'Target backend storage driver (auto, composefs, fuse, container, projfs)'
+    description: 'Target backend storage driver (auto, composefs, fuse, nfs, container, projfs)'
     required: false
     default: 'auto'
   fail-on-cache-miss:
@@ -41,9 +41,9 @@ inputs:
     required: false
     default: 'false'
   quarantine-on-failure:
-    description: 'Quarantine dirty CoW upperdir on build failure instead of regular commit'
+    description: 'Quarantine dirty CoW upperdir checkpoint when a failure status is reported via TAUT_JOB_STATUS or RUNNER_JOB_STATUS (with default post-if: success(), post runs on job success only)'
     required: false
-    default: 'true'
+    default: ''
   readonly:
     description: 'Restore/mount only, disable delta commit on workflow step completion'
     required: false
@@ -64,24 +64,24 @@ inputs:
     required: false
     default: 'clean-dirs'
   ram-cache-ratio:
-    description: 'Fraction of total system RAM allocated to Strata RAM caches (Tier-0 + frame LRU, default 0.0625 = 1/16, e.g. 1 GiB on 16 GiB)'
+    description: 'Fraction of total system RAM allocated to Taut RAM caches (Tier-0 + frame LRU, default 0.0625 = 1/16, e.g. 1 GiB on 16 GiB)'
     required: false
     default: '0.0625'
   ram-cache-max-mb:
-    description: 'Optional hard cap in MiB for combined Strata RAM caches (overrides ram-cache-ratio when set)'
+    description: 'Optional hard cap in MiB for combined Taut RAM caches (overrides ram-cache-ratio when set)'
     required: false
   shared-daemon:
-    description: 'Reuse a single background stratad daemon and warm CAS cache across steps in the same job'
+    description: 'Reuse a single background tautd daemon and warm CAS cache across steps in the same job'
     required: false
     default: 'true'
   layers:
     description: 'Optional JSON array of independent cache layer configurations ({ name?, key?, restoreKeys?, paths?, cache?, detect?, readonly?, slot?, saveOnExactHit?, failOnCacheMiss?, exportEnvs? }) mounted concurrently via one shared daemon'
     required: false
-  stratad-path:
-    description: 'Path to pre-installed stratad binary if not in standard locations'
+  tautd-path:
+    description: 'Path to pre-installed tautd binary if not in standard locations'
     required: false
-  stratad-version:
-    description: 'Version tag of stratad daemon to use or download (default: latest)'
+  tautd-version:
+    description: 'Version tag of tautd daemon to use or download (default: latest)'
     required: false
     default: 'latest'
 
@@ -105,4 +105,4 @@ runs:
   pre-if: 'always()'
   main: 'dist/main.js'
   post: 'dist/post.js'
-  post-if: 'always()'
+  post-if: 'success()'
