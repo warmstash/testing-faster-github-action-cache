@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Compare GitHub Actions benchmark runs (Baseline vs. Taut) with per-step diffs."""
+"""Compare 3-way GitHub Actions benchmark runs (Stock vs. Tuned vs. WarmStash)."""
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -8,7 +10,8 @@ import sys
 from datetime import datetime
 
 
-DEFAULT_REPO = "taut-sh/testing-faster-github-action-cache"
+DEFAULT_REPO = "warmstash/testing-faster-github-action-cache"
+APT_BUCKETS = {"Install Linux dependencies", "Install build dependencies"}
 
 
 def parse_ts(ts: str | None) -> datetime | None:
@@ -25,17 +28,39 @@ def dur_secs(started: str | None, completed: str | None) -> float:
     return max(0.0, (co - st).total_seconds())
 
 
-def fetch_jobs(repo: str, run_id: str) -> dict:
+def classify_job(name: str) -> str | None:
+    low = name.lower()
+    if "probe" in low:
+        return None
+    if "warmstash" in low:
+        return "warmstash"
+    if "tuned" in low or "mtime" in low:
+        return "tuned"
+    if "stock" in low or "baseline" in low:
+        return "stock"
+    return None
+
+
+def fetch_run_meta(repo: str, run_id: str) -> dict:
+    raw = subprocess.check_output(
+        ["gh", "api", f"repos/{repo}/actions/runs/{run_id}"],
+        text=True,
+    )
+    return json.loads(raw)
+
+
+def fetch_jobs(repo: str, run_id: str) -> dict[str, dict]:
     raw = subprocess.check_output(
         ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"],
         text=True,
     )
     data = json.loads(raw)
-    jobs = {}
+    jobs: dict[str, dict] = {}
     for job in data.get("jobs", []):
         name = job.get("name", "")
-        low = name.lower()
-        key = "baseline" if "baseline" in low else "taut" if ("taut" in low or "strata" in low) else name
+        key = classify_job(name)
+        if not key:
+            continue
         steps = []
         for s in job.get("steps", []):
             steps.append(
@@ -58,185 +83,321 @@ def fetch_jobs(repo: str, run_id: str) -> dict:
 
 
 def canonical_bucket(step_name: str) -> str:
-    low = step_name.lower()
+    low = step_name.strip().lower()
     if low == "set up job":
         return "Set up job"
     if low == "complete job":
         return "Complete job"
-    if low in ("pre taut cache", "pre strata cache"):
-        return "Cache Pre (Taut)"
+    if low == "pre warmstash cache":
+        return "Cache Pre"
     if "checkout" in low:
         return "Post Checkout" if low.startswith("post ") else "Checkout"
+    if low == "fleet & storage snapshot":
+        return "Fleet & storage snapshot"
     if "apply incremental edit" in low:
         return "Apply incremental edit"
-    if "install rust" in low:
-        return "Install Rust"
-    if "install linux dependencies" in low:
-        return "Install Linux dependencies"
-    if low in ("rust cache (swatinem)", "taut cache", "strata cache"):
-        return "Cache Restore / Mount"
-    if low in ("verify taut mount", "verify strata mount"):
-        return "Verify Taut mount"
-    if low in ("post rust cache (swatinem)", "post taut cache", "post strata cache"):
+    if low == "restore git mtimes":
+        return "Restore git mtimes"
+    if low in (
+        "warmstash cache",
+        "rust cache (swatinem)",
+        "setup pnpm store cache",
+        "setup tuned cache (actions/cache@v4)",
+        "setup ccache cache (actions/cache@v4)",
+    ):
+        return "Cache Restore"
+    if low in (
+        "post warmstash cache",
+        "post rust cache (swatinem)",
+        "post setup pnpm store cache",
+        "post setup tuned cache (actions/cache@v4)",
+        "post setup ccache cache (actions/cache@v4)",
+    ):
         return "Cache Save / Post"
     if low.startswith("post "):
         return "Post Cleanup (other)"
-    return step_name
+    return step_name.strip()
 
 
-def bucket_totals(steps: list[dict]) -> dict[str, float]:
+def bucket_totals(steps: list[dict]) -> tuple[dict[str, float], list[str]]:
     totals: dict[str, float] = {}
+    order: list[str] = []
     for s in steps:
         b = canonical_bucket(s["name"])
+        if b not in totals:
+            order.append(b)
         totals[b] = totals.get(b, 0.0) + s["duration_s"]
-    return totals
+    return totals, order
 
 
-def fmt_delta(base_s: float, taut_s: float) -> tuple[str, str]:
-    diff = taut_s - base_s
-    sign = "+" if diff > 0 else ""
-    pct = ((taut_s - base_s) / base_s * 100.0) if base_s > 0 else 0.0
-    pct_sign = "+" if pct > 0 else ""
-    speedup = f"{base_s / taut_s:.2f}x" if taut_s > 0 and base_s > 0 else "—"
-    return f"{sign}{diff:.1f}s ({pct_sign}{pct:.1f}%)", speedup
-
-
-def render_phase(phase_label: str, run_id: str, jobs: dict) -> list[str]:
-    lines = [f"## Phase: {phase_label} (Run `{run_id}`)", ""]
-    base = jobs.get("baseline")
-    taut = jobs.get("taut")
-    if not base or not taut:
-        lines.append(f"Missing baseline or taut job in run {run_id}: found {list(jobs.keys())}")
-        lines.append("")
-        return lines
-
-    lines.append(
-        f"- **Baseline (`{base['name']}`):** `{base['conclusion']}` — **{base['duration_s']:.1f}s** ({base['duration_s']/60:.2f}m)"
-    )
-    lines.append(
-        f"- **Taut (`{taut['name']}`):** `{taut['conclusion']}` — **{taut['duration_s']:.1f}s** ({taut['duration_s']/60:.2f}m)"
-    )
-    overall_diff, overall_speedup = fmt_delta(base["duration_s"], taut["duration_s"])
-    lines.append(f"- **Overall Wall-Clock Diff:** `{overall_diff}` | **Speedup:** `{overall_speedup}`")
-    lines.append("")
-
-    base_b = bucket_totals(base["steps"])
-    taut_b = bucket_totals(taut["steps"])
-
-    ordered_buckets = [
+def merge_step_order(orders: list[list[str]]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    preferred_prefix = [
         "Set up job",
-        "Cache Pre (Taut)",
+        "Cache Pre",
         "Checkout",
+        "Fleet & storage snapshot",
         "Apply incremental edit",
-        "Install Rust",
-        "Install Linux dependencies",
-        "Cache Restore / Mount",
-        "Verify Taut mount",
-        "test tauri-utils",
-        "run acl-tests",
-        "test tauri",
-        "test tauri-runtime-wry",
-        "test tauri examples",
+        "Restore git mtimes",
+    ]
+    preferred_suffix = [
         "Cache Save / Post",
         "Post Checkout",
         "Post Cleanup (other)",
         "Complete job",
     ]
-    for k in list(base_b.keys()) + list(taut_b.keys()):
-        if k not in ordered_buckets:
-            ordered_buckets.append(k)
+    all_keys = [k for order in orders for k in order]
+    for k in preferred_prefix:
+        if k in all_keys and k not in seen:
+            merged.append(k)
+            seen.add(k)
+    for order in orders:
+        for k in order:
+            if k in preferred_suffix or k in seen:
+                continue
+            merged.append(k)
+            seen.add(k)
+    for k in preferred_suffix:
+        if k in all_keys and k not in seen:
+            merged.append(k)
+            seen.add(k)
+    return merged
+
+
+def fmt_delta(baseline_s: float | None, warmstash_s: float | None) -> str:
+    if baseline_s is None or warmstash_s is None or baseline_s <= 0 or warmstash_s <= 0:
+        return "—"
+    diff = warmstash_s - baseline_s
+    sign = "+" if diff > 0 else ""
+    pct = (diff / baseline_s) * 100.0
+    pct_sign = "+" if pct > 0 else ""
+    speedup = baseline_s / warmstash_s
+    return f"{sign}{diff:.1f}s ({pct_sign}{pct:.1f}%, {speedup:.2f}x)"
+
+
+def fmt_speedup_cell(baseline_s: float | None, warmstash_s: float | None) -> str:
+    if baseline_s is None or warmstash_s is None or baseline_s <= 0 or warmstash_s <= 0:
+        return "—"
+    diff = warmstash_s - baseline_s
+    sign = "+" if diff > 0 else ""
+    speedup = baseline_s / warmstash_s
+    return f"{sign}{diff:.1f}s ({speedup:.2f}x)"
+
+
+def fmt_secs(val: float | None) -> str:
+    if val is None:
+        return "—"
+    return f"{val:.1f}s"
+
+
+def job_metrics(job: dict | None) -> dict:
+    if not job:
+        return {
+            "present": False,
+            "total": None,
+            "non_apt": None,
+            "cache": None,
+            "buckets": {},
+            "order": [],
+        }
+    buckets, order = bucket_totals(job["steps"])
+    total = job["duration_s"]
+    apt_s = sum(buckets.get(b, 0.0) for b in APT_BUCKETS)
+    cache_s = (
+        buckets.get("Cache Pre", 0.0)
+        + buckets.get("Cache Restore", 0.0)
+        + buckets.get("Cache Save / Post", 0.0)
+    )
+    return {
+        "present": True,
+        "total": total,
+        "non_apt": max(0.0, total - apt_s),
+        "apt": apt_s,
+        "cache": cache_s,
+        "buckets": buckets,
+        "order": order,
+    }
+
+
+def render_phase(phase_label: str, run_id: str, jobs: dict[str, dict]) -> list[str]:
+    lines = [f"## Phase: {phase_label} (Run `{run_id}`)", ""]
+    if not jobs:
+        lines.append(f"No recognized benchmark jobs found in run `{run_id}`.")
+        lines.append("")
+        return lines
+
+    role_labels = [
+        ("stock", "Baseline Stock"),
+        ("tuned", "Baseline Tuned"),
+        ("warmstash", "WarmStash"),
+    ]
+    metrics = {role: job_metrics(jobs.get(role)) for role, _ in role_labels}
+
+    for role, label in role_labels:
+        job = jobs.get(role)
+        m = metrics[role]
+        if job and m["present"]:
+            extra = ""
+            if m["apt"] > 0:
+                extra = f", Non-APT **{m['non_apt']:.1f}s**"
+            lines.append(
+                f"- **{label} (`{job['name']}`):** `{job['conclusion']}` — "
+                f"**{m['total']:.1f}s** ({m['total']/60:.2f}m{extra}, Cache **{m['cache']:.1f}s**)"
+            )
+        else:
+            lines.append(f"- **{label}:** _not run / missing_")
+
+    ws_m = metrics["warmstash"]
+    st_m = metrics["stock"]
+    tu_m = metrics["tuned"]
+    if ws_m["present"] and st_m["present"]:
+        lines.append(
+            f"- **WarmStash vs. Stock:** `{fmt_delta(st_m['total'], ws_m['total'])}` wall | "
+            f"`{fmt_delta(st_m['non_apt'], ws_m['non_apt'])}` Non-APT"
+        )
+    if ws_m["present"] and tu_m["present"]:
+        lines.append(
+            f"- **WarmStash vs. Tuned:** `{fmt_delta(tu_m['total'], ws_m['total'])}` wall | "
+            f"`{fmt_delta(tu_m['non_apt'], ws_m['non_apt'])}` Non-APT"
+        )
+    lines.append("")
+
+    ordered_buckets = merge_step_order(
+        [metrics[r]["order"] for r, _ in role_labels if metrics[r]["present"]]
+    )
 
     lines.append("### Aligned Per-Step Comparison")
     lines.append("")
-    lines.append("| Step / Phase | Baseline (s) | Taut (s) | Diff (Taut - Base) | Speedup |")
-    lines.append("| :--- | ---: | ---: | ---: | ---: |")
+    lines.append(
+        "| Step / Phase | Stock (s) | Tuned (s) | WarmStash (s) | WarmStash vs Stock | WarmStash vs Tuned |"
+    )
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
 
     for b in ordered_buckets:
-        if b not in base_b and b not in taut_b:
-            continue
-        bs = base_b.get(b, 0.0)
-        ts = taut_b.get(b, 0.0)
-        diff_str, spd = fmt_delta(bs, ts)
-        lines.append(f"| {b} | {bs:.1f}s | {ts:.1f}s | {diff_str} | {spd} |")
+        ss = st_m["buckets"].get(b, 0.0) if st_m["present"] else None
+        ts = tu_m["buckets"].get(b, 0.0) if tu_m["present"] else None
+        ws = ws_m["buckets"].get(b, 0.0) if ws_m["present"] else None
+        lines.append(
+            f"| {b} | {fmt_secs(ss)} | {fmt_secs(ts)} | {fmt_secs(ws)} | "
+            f"{fmt_speedup_cell(ss, ws)} | {fmt_speedup_cell(ts, ws)} |"
+        )
 
-    base_cache_total = base_b.get("Cache Restore / Mount", 0.0) + base_b.get("Cache Save / Post", 0.0)
-    taut_cache_total = (
-        taut_b.get("Cache Pre (Taut)", 0.0)
-        + taut_b.get("Cache Restore / Mount", 0.0)
-        + taut_b.get("Cache Save / Post", 0.0)
-    )
-    cache_diff, cache_spd = fmt_delta(base_cache_total, taut_cache_total)
     lines.append(
-        f"| **Total Cache Lifecycle (Pre + Restore/Mount + Save/Post)** | **{base_cache_total:.1f}s** | **{taut_cache_total:.1f}s** | **{cache_diff}** | **{cache_spd}** |"
+        f"| **Cache Lifecycle (Pre + Restore + Save/Post)** | "
+        f"**{fmt_secs(st_m['cache'])}** | **{fmt_secs(tu_m['cache'])}** | **{fmt_secs(ws_m['cache'])}** | "
+        f"**{fmt_speedup_cell(st_m['cache'], ws_m['cache'])}** | **{fmt_speedup_cell(tu_m['cache'], ws_m['cache'])}** |"
     )
-    overall_d, overall_s = fmt_delta(base["duration_s"], taut["duration_s"])
+    if any(metrics[r]["present"] and metrics[r]["apt"] > 0 for r, _ in role_labels):
+        lines.append(
+            f"| **Non-APT Wall-Clock** | "
+            f"**{fmt_secs(st_m['non_apt'])}** | **{fmt_secs(tu_m['non_apt'])}** | **{fmt_secs(ws_m['non_apt'])}** | "
+            f"**{fmt_speedup_cell(st_m['non_apt'], ws_m['non_apt'])}** | **{fmt_speedup_cell(tu_m['non_apt'], ws_m['non_apt'])}** |"
+        )
     lines.append(
-        f"| **Total Job Wall-Clock** | **{base['duration_s']:.1f}s** | **{taut['duration_s']:.1f}s** | **{overall_d}** | **{overall_s}** |"
+        f"| **Total Job Wall-Clock** | "
+        f"**{fmt_secs(st_m['total'])}** | **{fmt_secs(tu_m['total'])}** | **{fmt_secs(ws_m['total'])}** | "
+        f"**{fmt_speedup_cell(st_m['total'], ws_m['total'])}** | **{fmt_speedup_cell(tu_m['total'], ws_m['total'])}** |"
     )
     lines.append("")
 
     lines.append("<details>")
     lines.append("<summary>Raw GitHub Actions step timings</summary>")
     lines.append("")
-    lines.append("**Baseline raw steps:**")
-    for s in base["steps"]:
-        lines.append(f"- `{s['name']}`: {s['duration_s']:.1f}s ({s['conclusion']})")
-    lines.append("")
-    lines.append("**Taut raw steps:**")
-    for s in taut["steps"]:
-        lines.append(f"- `{s['name']}`: {s['duration_s']:.1f}s ({s['conclusion']})")
-    lines.append("")
+    for role, label in role_labels:
+        job = jobs.get(role)
+        if not job:
+            continue
+        lines.append(f"**{label} raw steps (`{job['name']}`):**")
+        for s in job["steps"]:
+            lines.append(f"- `{s['name']}`: {s['duration_s']:.1f}s ({s['conclusion']})")
+        lines.append("")
     lines.append("</details>")
     lines.append("")
     return lines
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compare baseline vs Taut benchmark runs.")
-    parser.add_argument("--repo", default=DEFAULT_REPO)
-    parser.add_argument("--cold", required=True, help="Cold seed run ID")
-    parser.add_argument("--warm-clean", required=True, help="Warm clean run ID")
-    parser.add_argument("--warm-incremental", required=True, help="Warm incremental run ID")
+    parser = argparse.ArgumentParser(
+        description="Compare 3-way GitHub Actions benchmark runs (Stock vs. Tuned vs. WarmStash)."
+    )
+    parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub repository owner/name")
+    parser.add_argument("--cold", default="", help="Cold seed run ID")
+    parser.add_argument("--warm-clean", default="", help="Warm clean run ID (Warm #1)")
+    parser.add_argument("--warm-repeat", default="", help="Optional repeat warm clean run ID (Warm #2)")
+    parser.add_argument("--warm-incremental", default="", help="Warm incremental edit run ID")
+    parser.add_argument("--title", default="", help="Optional report title override")
     parser.add_argument("--out", default="", help="Optional markdown output file")
     args = parser.parse_args()
 
     phases = [
-        ("Cold Seed", args.cold),
-        ("Warm Clean Hit", args.warm_clean),
-        ("Warm Incremental Edit", args.warm_incremental),
+        (label, run_id.strip())
+        for label, run_id in [
+            ("Cold Seed", args.cold),
+            ("Warm Clean #1", args.warm_clean),
+            ("Warm Clean #2", args.warm_repeat),
+            ("Warm Incremental", args.warm_incremental),
+        ]
+        if run_id and run_id.strip()
     ]
+    if not phases:
+        parser.error("Provide at least one run ID (--cold, --warm-clean, --warm-repeat, or --warm-incremental).")
+
+    title = args.title.strip()
+    if not title:
+        try:
+            meta = fetch_run_meta(args.repo, phases[0][1])
+            wf_name = meta.get("name") or meta.get("display_title") or "GitHub Actions Benchmark"
+            title = f"Benchmark Report: {wf_name}"
+        except Exception:
+            title = "3-Way GitHub Actions Cache Benchmark Report"
 
     all_lines = [
-        "# Benchmark Report: `tauri-apps/tauri` (`test-core`, `--all-features`, `ubuntu-24.04`)",
+        f"# {title}",
         "",
         f"Repository: `https://github.com/{args.repo}`",
         "",
-        "## Summary Across Phases",
+        "## Summary Across Phases (Wall-Clock)",
         "",
-        "| Phase | Baseline Total | Taut Total | Overall Diff | Overall Speedup | Baseline Cache Steps | Taut Cache Steps | Cache Speedup |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Phase | Stock | Tuned | WarmStash | vs Stock | vs Tuned | Cache (Stock / Tuned / WS) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
-    phase_outputs = []
+    non_apt_rows: list[str] = []
+    phase_outputs: list[str] = []
+
     for label, run_id in phases:
         jobs = fetch_jobs(args.repo, run_id)
-        base = jobs.get("baseline")
-        taut = jobs.get("taut")
-        if base and taut:
-            od, os_ = fmt_delta(base["duration_s"], taut["duration_s"])
-            bb = bucket_totals(base["steps"])
-            tb = bucket_totals(taut["steps"])
-            bc = bb.get("Cache Restore / Mount", 0.0) + bb.get("Cache Save / Post", 0.0)
-            tc = (
-                tb.get("Cache Pre (Taut)", 0.0)
-                + tb.get("Cache Restore / Mount", 0.0)
-                + tb.get("Cache Save / Post", 0.0)
+        st = job_metrics(jobs.get("stock"))
+        tu = job_metrics(jobs.get("tuned"))
+        ws = job_metrics(jobs.get("warmstash"))
+
+        cache_triplet = (
+            f"{fmt_secs(st['cache'])} / {fmt_secs(tu['cache'])} / {fmt_secs(ws['cache'])}"
+        )
+        all_lines.append(
+            f"| {label} | {fmt_secs(st['total'])} | {fmt_secs(tu['total'])} | {fmt_secs(ws['total'])} | "
+            f"{fmt_speedup_cell(st['total'], ws['total'])} | {fmt_speedup_cell(tu['total'], ws['total'])} | {cache_triplet} |"
+        )
+        if any(m["present"] and m["apt"] > 0 for m in (st, tu, ws)):
+            non_apt_rows.append(
+                f"| {label} | {fmt_secs(st['non_apt'])} | {fmt_secs(tu['non_apt'])} | {fmt_secs(ws['non_apt'])} | "
+                f"{fmt_speedup_cell(st['non_apt'], ws['non_apt'])} | {fmt_speedup_cell(tu['non_apt'], ws['non_apt'])} |"
             )
-            cd, cs = fmt_delta(bc, tc)
-            all_lines.append(
-                f"| {label} | {base['duration_s']:.1f}s | {taut['duration_s']:.1f}s | {od} | {os_} | {bc:.1f}s | {tc:.1f}s | {cs} |"
-            )
+
         phase_outputs.extend(render_phase(label, run_id, jobs))
+
+    if non_apt_rows:
+        all_lines.extend(
+            [
+                "",
+                "## Summary Across Phases (Non-APT Work Time)",
+                "",
+                "| Phase | Stock | Tuned | WarmStash | vs Stock | vs Tuned |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+                *non_apt_rows,
+            ]
+        )
 
     all_lines.append("")
     all_lines.extend(phase_outputs)
