@@ -127,19 +127,18 @@ def fetch_job_log(repo: str, job_id: int) -> str:
 
 def parse_hw(log: str) -> tuple[str, str]:
     cpu = "unknown"
-    m = re.search(r"BENCH_CPU_MODEL=(.+)", log)
-    if m:
-        cpu = m.group(1).strip()
-    else:
-        m2 = re.search(r"Model name:\s+(.+)", log)
-        if m2:
-            cpu = m2.group(1).strip()
-
     disk = "unknown"
-    d = re.search(r"BENCH_ROOT_DISK=([^\s]+)", log)
-    if d:
-        disk = d.group(1).strip()
-    else:
+    for line in log.splitlines():
+        body = line.split(" ", 1)[-1] if " " in line else line
+        if body.startswith("BENCH_CPU_MODEL=") and "${" not in body:
+            cpu = body.split("=", 1)[1].strip()
+        elif body.startswith("BENCH_ROOT_DISK=") and "${" not in body:
+            disk = body.split("=", 1)[1].strip()
+    if cpu == "unknown":
+        m = re.search(r"Model name:\s+(.+)", log)
+        if m:
+            cpu = m.group(1).strip()
+    if disk == "unknown":
         d2 = re.search(r"DISK 0->1 [^\[]+\[([^\]]+)\]", log)
         if d2:
             disk = d2.group(1).strip()
@@ -185,6 +184,7 @@ def run_phase(
     prefix: str,
     target_cpu: str,
     max_attempts: int,
+    adopted_runs: list[int] | None = None,
 ) -> dict[str, dict]:
     wf_phase = "warm-clean" if phase == "warm-repeat" else phase
     cache_key = f"{prefix}inc1" if phase == "warm-incremental" else f"{prefix}seed"
@@ -194,6 +194,21 @@ def run_phase(
     attempts = {role: 0 for role in ROLES}
 
     print(f"[{workflow}] === Phase {phase} (key={cache_key}, target='{target_cpu}') ===", flush=True)
+    for rid in adopted_runs or []:
+        for job in fetch_run_jobs(repo, rid):
+            arm = classify_job(job.get("name", ""))
+            if not arm or arm in matched_done:
+                continue
+            status = job.get("status")
+            conclusion = job.get("conclusion")
+            if status != "completed" or conclusion == "success":
+                in_flight[arm] = rid
+                attempts[arm] = max(attempts[arm], 1)
+                print(
+                    f"[{workflow}] Adopted {phase}/{arm} from run {rid} (status={status}, conclusion={conclusion})",
+                    flush=True,
+                )
+
     while len(matched_done) < len(ROLES):
         needed = [r for r in ROLES if r not in matched_done and r not in in_flight]
         if needed:
@@ -291,10 +306,22 @@ def main() -> int:
         help="Ordered phases to run",
     )
     parser.add_argument("--max-attempts", type=int, default=12, help="Max dispatch attempts per arm per phase")
+    parser.add_argument(
+        "--adopt",
+        action="append",
+        default=[],
+        help="Optional phase=id1,id2,... list of in-flight/completed runs to adopt",
+    )
     parser.add_argument("--title", default="", help="Optional compare_runs.py report title")
     parser.add_argument("--out", default="", help="Optional markdown report path")
     parser.add_argument("--manifest", default="", help="Optional JSON manifest output path")
     args = parser.parse_args()
+
+    adopt_map: dict[str, list[int]] = {}
+    for item in args.adopt:
+        if "=" in item:
+            p, rids = item.split("=", 1)
+            adopt_map[p.strip()] = [int(x.strip()) for x in rids.split(",") if x.strip()]
 
     manifest: dict = {
         "repo": args.repo,
@@ -312,6 +339,7 @@ def main() -> int:
             args.prefix,
             args.target_cpu,
             args.max_attempts,
+            adopt_map.get(phase),
         )
         manifest["phases"][phase] = matched
         save_manifest(args.manifest, manifest)

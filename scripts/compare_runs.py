@@ -62,19 +62,18 @@ def fetch_job_hw(repo: str, job_id: int) -> tuple[str, str]:
         return "unknown", "unknown"
 
     cpu = "unknown"
-    m = re.search(r"BENCH_CPU_MODEL=(.+)", log)
-    if m:
-        cpu = m.group(1).strip()
-    else:
-        m2 = re.search(r"Model name:\s+(.+)", log)
-        if m2:
-            cpu = m2.group(1).strip()
-
     disk = "unknown"
-    d = re.search(r"BENCH_ROOT_DISK=([^\s]+)", log)
-    if d:
-        disk = d.group(1).strip()
-    else:
+    for line in log.splitlines():
+        body = line.split(" ", 1)[-1] if " " in line else line
+        if body.startswith("BENCH_CPU_MODEL=") and "${" not in body:
+            cpu = body.split("=", 1)[1].strip()
+        elif body.startswith("BENCH_ROOT_DISK=") and "${" not in body:
+            disk = body.split("=", 1)[1].strip()
+    if cpu == "unknown":
+        m = re.search(r"Model name:\s+(.+)", log)
+        if m:
+            cpu = m.group(1).strip()
+    if disk == "unknown":
         d2 = re.search(r"DISK 0->1 [^\[]+\[([^\]]+)\]", log)
         if d2:
             disk = d2.group(1).strip()
