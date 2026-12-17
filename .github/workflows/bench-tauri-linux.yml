@@ -496,7 +496,7 @@ jobs:
           restore-keys: ${{ inputs.restore_prefix }}
           normalize-git-mtimes: ${{ inputs.warmstash_mtime_mode }}
           ram-cache-ratio: '0.25'
-          warmstashd-version: 'v0.1.5'
+          warmstashd-version: 'v0.1.6'
           path: |
             /home/runner/.cargo/registry/index
             /home/runner/.cargo/registry/src
