@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -12,6 +13,7 @@ from datetime import datetime
 
 DEFAULT_REPO = "warmstash/testing-faster-github-action-cache"
 APT_BUCKETS = {"Install Linux dependencies", "Install build dependencies"}
+ROLES = ("stock", "tuned", "warmstash")
 
 
 def parse_ts(ts: str | None) -> datetime | None:
@@ -49,41 +51,123 @@ def fetch_run_meta(repo: str, run_id: str) -> dict:
     return json.loads(raw)
 
 
-def fetch_jobs(repo: str, run_id: str) -> dict[str, dict]:
+def fetch_job_hw(repo: str, job_id: int) -> tuple[str, str]:
+    try:
+        log = subprocess.check_output(
+            ["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"],
+            text=True,
+            errors="ignore",
+        )
+    except subprocess.CalledProcessError:
+        return "unknown", "unknown"
+
+    cpu = "unknown"
+    m = re.search(r"BENCH_CPU_MODEL=(.+)", log)
+    if m:
+        cpu = m.group(1).strip()
+    else:
+        m2 = re.search(r"Model name:\s+(.+)", log)
+        if m2:
+            cpu = m2.group(1).strip()
+
+    disk = "unknown"
+    d = re.search(r"BENCH_ROOT_DISK=([^\s]+)", log)
+    if d:
+        disk = d.group(1).strip()
+    else:
+        d2 = re.search(r"DISK 0->1 [^\[]+\[([^\]]+)\]", log)
+        if d2:
+            disk = d2.group(1).strip()
+    return cpu, disk
+
+
+def _parse_job_record(repo: str, run_id: str, job: dict, fetch_hw: bool) -> dict:
+    steps = [
+        {
+            "number": s.get("number"),
+            "name": s.get("name", ""),
+            "conclusion": s.get("conclusion", ""),
+            "duration_s": dur_secs(s.get("started_at"), s.get("completed_at")),
+        }
+        for s in job.get("steps", [])
+    ]
+    jid = int(job["id"])
+    cpu, disk = fetch_job_hw(repo, jid) if fetch_hw else ("unknown", "unknown")
+    return {
+        "id": jid,
+        "run_id": run_id,
+        "name": job.get("name", ""),
+        "conclusion": job.get("conclusion"),
+        "runner_name": job.get("runner_name"),
+        "duration_s": dur_secs(job.get("started_at"), job.get("completed_at")),
+        "cpu": cpu,
+        "disk": disk,
+        "steps": steps,
+    }
+
+
+def _fetch_run_jobs_raw(repo: str, run_id: str) -> list[dict]:
     raw = subprocess.check_output(
         ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"],
         text=True,
     )
-    data = json.loads(raw)
+    return json.loads(raw).get("jobs", [])
+
+
+def fetch_jobs(repo: str, spec: str) -> tuple[dict[str, dict], list[str]]:
+    """Resolve single run ID, comma-separated run IDs, or `stock=1,tuned=2,warmstash=3`."""
     jobs: dict[str, dict] = {}
-    for job in data.get("jobs", []):
-        name = job.get("name", "")
-        key = classify_job(name)
-        if not key:
-            continue
-        steps = []
-        for s in job.get("steps", []):
-            steps.append(
-                {
-                    "number": s.get("number"),
-                    "name": s.get("name", ""),
-                    "conclusion": s.get("conclusion", ""),
-                    "duration_s": dur_secs(s.get("started_at"), s.get("completed_at")),
-                }
-            )
-        jobs[key] = {
-            "id": job.get("id"),
-            "name": name,
-            "conclusion": job.get("conclusion"),
-            "runner_name": job.get("runner_name"),
-            "duration_s": dur_secs(job.get("started_at"), job.get("completed_at")),
-            "steps": steps,
+    run_ids_used: list[str] = []
+    tokens = [t.strip() for t in spec.split(",") if t.strip()]
+
+    if all("=" in t for t in tokens):
+        role_runs: dict[str, str] = {}
+        for tok in tokens:
+            role, rid = tok.split("=", 1)
+            role = role.strip().lower()
+            rid = rid.strip()
+            if role not in ROLES:
+                raise ValueError(f"Unknown role '{role}' in spec '{spec}'")
+            role_runs[role] = rid
+            if rid not in run_ids_used:
+                run_ids_used.append(rid)
+
+        cache: dict[str, list[dict]] = {
+            rid: _fetch_run_jobs_raw(repo, rid) for rid in run_ids_used
         }
-    return jobs
+        for role, rid in role_runs.items():
+            candidates = [j for j in cache[rid] if classify_job(j.get("name", "")) == role]
+            chosen = next((j for j in candidates if j.get("conclusion") == "success"), None)
+            if chosen is None and candidates:
+                chosen = candidates[0]
+            if chosen:
+                jobs[role] = _parse_job_record(repo, rid, chosen, fetch_hw=True)
+        return jobs, run_ids_used
+
+    for rid in tokens:
+        if rid not in run_ids_used:
+            run_ids_used.append(rid)
+        for job in _fetch_run_jobs_raw(repo, rid):
+            role = classify_job(job.get("name", ""))
+            if not role:
+                continue
+            prev = jobs.get(role)
+            if prev is None or (
+                prev.get("conclusion") != "success" and job.get("conclusion") == "success"
+            ):
+                jobs[role] = _parse_job_record(repo, rid, job, fetch_hw=False)
+
+    for role, job in list(jobs.items()):
+        cpu, disk = fetch_job_hw(repo, job["id"])
+        job["cpu"] = cpu
+        job["disk"] = disk
+    return jobs, run_ids_used
 
 
 def canonical_bucket(step_name: str) -> str:
     low = step_name.strip().lower()
+    if low == "cpu sku gate":
+        return "CPU SKU Gate"
     if low == "set up job":
         return "Set up job"
     if low == "complete job":
@@ -135,6 +219,7 @@ def merge_step_order(orders: list[list[str]]) -> list[str]:
     seen: set[str] = set()
     preferred_prefix = [
         "Set up job",
+        "CPU SKU Gate",
         "Cache Pre",
         "Checkout",
         "Fleet & storage snapshot",
@@ -191,12 +276,26 @@ def fmt_secs(val: float | None) -> str:
     return f"{val:.1f}s"
 
 
+def parity_summary(jobs: dict[str, dict]) -> str:
+    present = [jobs[r] for r in ROLES if r in jobs]
+    if len(present) < 2:
+        return "N/A"
+    cpus = {j["cpu"] for j in present}
+    if len(cpus) == 1:
+        cpu = next(iter(cpus))
+        if cpu != "unknown":
+            return f"MATCHED ({cpu})"
+    detail = " / ".join(jobs[r]["cpu"] if r in jobs else "—" for r in ROLES)
+    return f"MISMATCHED ({detail})"
+
+
 def job_metrics(job: dict | None) -> dict:
     if not job:
         return {
             "present": False,
             "total": None,
             "non_apt": None,
+            "apt": 0.0,
             "cache": None,
             "buckets": {},
             "order": [],
@@ -220,13 +319,17 @@ def job_metrics(job: dict | None) -> dict:
     }
 
 
-def render_phase(phase_label: str, run_id: str, jobs: dict[str, dict]) -> list[str]:
-    lines = [f"## Phase: {phase_label} (Run `{run_id}`)", ""]
+def render_phase(
+    phase_label: str, spec: str, jobs: dict[str, dict], run_ids_used: list[str]
+) -> list[str]:
+    run_disp = spec if len(run_ids_used) <= 1 else ", ".join(run_ids_used)
+    lines = [f"## Phase: {phase_label} (Run `{run_disp}`)", ""]
     if not jobs:
-        lines.append(f"No recognized benchmark jobs found in run `{run_id}`.")
+        lines.append(f"No recognized benchmark jobs found in `{spec}`.")
         lines.append("")
         return lines
 
+    lines.append(f"- **Hardware Parity:** `{parity_summary(jobs)}`")
     role_labels = [
         ("stock", "Baseline Stock"),
         ("tuned", "Baseline Tuned"),
@@ -241,9 +344,11 @@ def render_phase(phase_label: str, run_id: str, jobs: dict[str, dict]) -> list[s
             extra = ""
             if m["apt"] > 0:
                 extra = f", Non-APT **{m['non_apt']:.1f}s**"
+            run_note = f" | run `{job['run_id']}`" if len(run_ids_used) > 1 else ""
             lines.append(
                 f"- **{label} (`{job['name']}`):** `{job['conclusion']}` — "
-                f"**{m['total']:.1f}s** ({m['total']/60:.2f}m{extra}, Cache **{m['cache']:.1f}s**)"
+                f"**{m['total']:.1f}s** ({m['total']/60:.2f}m{extra}, Cache **{m['cache']:.1f}s**; "
+                f"CPU `{job['cpu']}`, Disk `{job['disk']}`{run_note})"
             )
         else:
             lines.append(f"- **{label}:** _not run / missing_")
@@ -308,7 +413,9 @@ def render_phase(phase_label: str, run_id: str, jobs: dict[str, dict]) -> list[s
         job = jobs.get(role)
         if not job:
             continue
-        lines.append(f"**{label} raw steps (`{job['name']}`):**")
+        lines.append(
+            f"**{label} raw steps (`{job['name']}`, run `{job['run_id']}`, CPU `{job['cpu']}`):**"
+        )
         for s in job["steps"]:
             lines.append(f"- `{s['name']}`: {s['duration_s']:.1f}s ({s['conclusion']})")
         lines.append("")
@@ -322,31 +429,32 @@ def main() -> int:
         description="Compare 3-way GitHub Actions benchmark runs (Stock vs. Tuned vs. WarmStash)."
     )
     parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub repository owner/name")
-    parser.add_argument("--cold", default="", help="Cold seed run ID")
-    parser.add_argument("--warm-clean", default="", help="Warm clean run ID (Warm #1)")
-    parser.add_argument("--warm-repeat", default="", help="Optional repeat warm clean run ID (Warm #2)")
-    parser.add_argument("--warm-incremental", default="", help="Warm incremental edit run ID")
+    parser.add_argument("--cold", default="", help="Cold seed run ID or role=id map")
+    parser.add_argument("--warm-clean", default="", help="Warm clean run ID (Warm #1) or role=id map")
+    parser.add_argument("--warm-repeat", default="", help="Optional repeat warm clean run ID (Warm #2) or role=id map")
+    parser.add_argument("--warm-incremental", default="", help="Warm incremental edit run ID or role=id map")
     parser.add_argument("--title", default="", help="Optional report title override")
     parser.add_argument("--out", default="", help="Optional markdown output file")
     args = parser.parse_args()
 
     phases = [
-        (label, run_id.strip())
-        for label, run_id in [
+        (label, spec.strip())
+        for label, spec in [
             ("Cold Seed", args.cold),
             ("Warm Clean #1", args.warm_clean),
             ("Warm Clean #2", args.warm_repeat),
             ("Warm Incremental", args.warm_incremental),
         ]
-        if run_id and run_id.strip()
+        if spec and spec.strip()
     ]
     if not phases:
         parser.error("Provide at least one run ID (--cold, --warm-clean, --warm-repeat, or --warm-incremental).")
 
     title = args.title.strip()
+    first_rid = phases[0][1].split(",")[0].split("=")[-1].strip()
     if not title:
         try:
-            meta = fetch_run_meta(args.repo, phases[0][1])
+            meta = fetch_run_meta(args.repo, first_rid)
             wf_name = meta.get("name") or meta.get("display_title") or "GitHub Actions Benchmark"
             title = f"Benchmark Report: {wf_name}"
         except Exception:
@@ -359,33 +467,34 @@ def main() -> int:
         "",
         "## Summary Across Phases (Wall-Clock)",
         "",
-        "| Phase | Stock | Tuned | WarmStash | vs Stock | vs Tuned | Cache (Stock / Tuned / WS) |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Phase | Stock | Tuned | WarmStash | vs Stock | vs Tuned | Cache (Stock / Tuned / WS) | Hardware Parity |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
     ]
 
     non_apt_rows: list[str] = []
     phase_outputs: list[str] = []
 
-    for label, run_id in phases:
-        jobs = fetch_jobs(args.repo, run_id)
+    for label, spec in phases:
+        jobs, run_ids_used = fetch_jobs(args.repo, spec)
         st = job_metrics(jobs.get("stock"))
         tu = job_metrics(jobs.get("tuned"))
         ws = job_metrics(jobs.get("warmstash"))
+        hw = parity_summary(jobs)
 
         cache_triplet = (
             f"{fmt_secs(st['cache'])} / {fmt_secs(tu['cache'])} / {fmt_secs(ws['cache'])}"
         )
         all_lines.append(
             f"| {label} | {fmt_secs(st['total'])} | {fmt_secs(tu['total'])} | {fmt_secs(ws['total'])} | "
-            f"{fmt_speedup_cell(st['total'], ws['total'])} | {fmt_speedup_cell(tu['total'], ws['total'])} | {cache_triplet} |"
+            f"{fmt_speedup_cell(st['total'], ws['total'])} | {fmt_speedup_cell(tu['total'], ws['total'])} | {cache_triplet} | {hw} |"
         )
         if any(m["present"] and m["apt"] > 0 for m in (st, tu, ws)):
             non_apt_rows.append(
                 f"| {label} | {fmt_secs(st['non_apt'])} | {fmt_secs(tu['non_apt'])} | {fmt_secs(ws['non_apt'])} | "
-                f"{fmt_speedup_cell(st['non_apt'], ws['non_apt'])} | {fmt_speedup_cell(tu['non_apt'], ws['non_apt'])} |"
+                f"{fmt_speedup_cell(st['non_apt'], ws['non_apt'])} | {fmt_speedup_cell(tu['non_apt'], ws['non_apt'])} | {hw} |"
             )
 
-        phase_outputs.extend(render_phase(label, run_id, jobs))
+        phase_outputs.extend(render_phase(label, spec, jobs, run_ids_used))
 
     if non_apt_rows:
         all_lines.extend(
@@ -393,8 +502,8 @@ def main() -> int:
                 "",
                 "## Summary Across Phases (Non-APT Work Time)",
                 "",
-                "| Phase | Stock | Tuned | WarmStash | vs Stock | vs Tuned |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+                "| Phase | Stock | Tuned | WarmStash | vs Stock | vs Tuned | Hardware Parity |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
                 *non_apt_rows,
             ]
         )

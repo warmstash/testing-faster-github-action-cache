@@ -40,6 +40,11 @@ on:
           - files
           - clean-dirs
           - off
+      target_cpu:
+        description: "Optional CPU Model name substring pin for apples-to-apples runs (e.g. 'Xeon(R) 6975P-C'); non-matching runners fail fast before checkout/cache"
+        required: false
+        type: string
+        default: ""
       run_baseline_stock:
         description: "Run Baseline Stock (Swatinem/rust-cache)"
         required: false
@@ -77,6 +82,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: CPU SKU Gate
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+        run: |
+          MODEL=$(lscpu | awk -F: '/Model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
+          ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null || true)
+          ROOT_DISK=$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
+          echo "BENCH_CPU_MODEL=${MODEL:-unknown}"
+          echo "BENCH_ROOT_DISK=${ROOT_DISK:-unknown}"
+          if [ -n "$TARGET_CPU" ] && [[ "${MODEL:-}" != *"$TARGET_CPU"* ]]; then
+            echo "::notice::CPU SKU mismatch: got '${MODEL:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
+            exit 1
+          fi
+
       - name: Checkout tauri-apps/tauri
         uses: actions/checkout@v4
         with:
@@ -218,6 +237,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: CPU SKU Gate
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+        run: |
+          MODEL=$(lscpu | awk -F: '/Model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
+          ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null || true)
+          ROOT_DISK=$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
+          echo "BENCH_CPU_MODEL=${MODEL:-unknown}"
+          echo "BENCH_ROOT_DISK=${ROOT_DISK:-unknown}"
+          if [ -n "$TARGET_CPU" ] && [[ "${MODEL:-}" != *"$TARGET_CPU"* ]]; then
+            echo "::notice::CPU SKU mismatch: got '${MODEL:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
+            exit 1
+          fi
+
       - name: Checkout tauri-apps/tauri (full history for mtime restore)
         uses: actions/checkout@v4
         with:
@@ -396,6 +429,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: CPU SKU Gate
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+        run: |
+          MODEL=$(lscpu | awk -F: '/Model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
+          ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null || true)
+          ROOT_DISK=$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
+          echo "BENCH_CPU_MODEL=${MODEL:-unknown}"
+          echo "BENCH_ROOT_DISK=${ROOT_DISK:-unknown}"
+          if [ -n "$TARGET_CPU" ] && [[ "${MODEL:-}" != *"$TARGET_CPU"* ]]; then
+            echo "::notice::CPU SKU mismatch: got '${MODEL:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
+            exit 1
+          fi
+
       - name: Checkout tauri-apps/tauri
         uses: actions/checkout@v4
         with:

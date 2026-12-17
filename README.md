@@ -40,7 +40,7 @@ gh workflow run bench-cpp-llama.yml -R warmstash/testing-faster-github-action-ca
 
 ## Comparing Runs
 
-Use [`scripts/compare_runs.py`](scripts/compare_runs.py) to generate an aligned 3-way Markdown comparison table (both overall wall-clock and Non-APT work time):
+Use [`scripts/compare_runs.py`](scripts/compare_runs.py) to generate an aligned 3-way Markdown comparison table (both overall wall-clock and Non-APT work time), including CPU/disk parity verification:
 
 ```bash
 python3 scripts/compare_runs.py \
@@ -48,4 +48,16 @@ python3 scripts/compare_runs.py \
   --warm-clean <WARM1_RUN_ID> \
   --warm-repeat <WARM2_RUN_ID> \
   --warm-incremental <INC_RUN_ID>
+```
+
+## Apples-to-Apples CPU-Pinned Benchmarking
+
+Standard `ubuntu-24.04` runners span multiple CPU SKUs (`Intel(R) Xeon(R) 6975P-C`, `AMD EPYC 9V74`, `AMD EPYC 7763`, `INTEL(R) XEON(R) PLATINUM 8573C`). Each workflow accepts an optional `target_cpu` input that fails fast in `CPU SKU Gate` before checkout or caching on non-matching runners. Use [`scripts/run_apples_to_apples.py`](scripts/run_apples_to_apples.py) to automatically re-queue mismatched arms until all three baselines complete on the same CPU SKU:
+
+```bash
+python3 scripts/run_apples_to_apples.py \
+  --workflow bench-cpp-llama.yml \
+  --target-cpu "Intel(R) Xeon(R) 6975P-C" \
+  --prefix bench-cpp-a2a1- \
+  --out /tmp/a2a-cpp-report.md
 ```
