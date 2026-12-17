@@ -202,7 +202,7 @@ jobs:
 
       - name: Lint
         working-directory: ui
-        run: pnpm lint
+        run: pnpm --filter=v4 exec eslint . --cache --cache-location .cache/eslint/
 
       - name: Package tests
         working-directory: ui
@@ -402,6 +402,7 @@ jobs:
             ${{ github.workspace }}/ui/.turbo
             ${{ github.workspace }}/ui/apps/v4/.next/cache
             ${{ github.workspace }}/ui/apps/v4/.source
+            ${{ github.workspace }}/ui/apps/v4/.cache/eslint
           key: tuned-${{ inputs.cache_key }}
           restore-keys: |
             tuned-${{ inputs.restore_prefix }}
@@ -435,7 +436,7 @@ jobs:
 
       - name: Lint
         working-directory: ui
-        run: pnpm lint
+        run: pnpm --filter=v4 exec eslint . --cache --cache-location .cache/eslint/
 
       - name: Package tests
         working-directory: ui
@@ -593,7 +594,7 @@ jobs:
           restore-keys: ${{ inputs.restore_prefix }}
           normalize-git-mtimes: ${{ inputs.warmstash_mtime_mode }}
           ram-cache-ratio: '0.35'
-          warmstashd-version: 'v0.1.10'
+          warmstashd-version: 'v0.1.11'
           split-readonly-deps: true
           path: |
             ${{ github.workspace }}/ui/node_modules
@@ -606,6 +607,7 @@ jobs:
             ${{ github.workspace }}/ui/.turbo
             ${{ github.workspace }}/ui/apps/v4/.next/cache
             ${{ github.workspace }}/ui/apps/v4/.source
+            ${{ github.workspace }}/ui/apps/v4/.cache/eslint
 
       - name: Pre-Build snapshot
         run: |
@@ -637,7 +639,7 @@ jobs:
 
       - name: Lint
         working-directory: ui
-        run: pnpm lint
+        run: pnpm --filter=v4 exec eslint . --cache --cache-location .cache/eslint/
 
       - name: Package tests
         working-directory: ui
