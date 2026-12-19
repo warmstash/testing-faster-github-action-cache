@@ -63,6 +63,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   id-token: write
 
 env:
@@ -92,6 +93,9 @@ jobs:
             echo "::notice::CPU SKU mismatch: got '${MODEL:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
             exit 1
           fi
+
+      - name: WarmStash X-Ray
+        uses: warmstash/xray@v1
 
       - name: Checkout ggml-org/llama.cpp
         uses: actions/checkout@v4
@@ -245,6 +249,9 @@ jobs:
             echo "::notice::CPU SKU mismatch: got '${MODEL:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
             exit 1
           fi
+
+      - name: WarmStash X-Ray
+        uses: warmstash/xray@v1
 
       - name: Checkout ggml-org/llama.cpp (full history for mtime restore)
         uses: actions/checkout@v4
@@ -437,6 +444,9 @@ jobs:
             echo "::notice::CPU SKU mismatch: got '${MODEL:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
             exit 1
           fi
+
+      - name: WarmStash X-Ray
+        uses: warmstash/xray@v1
 
       - name: Checkout ggml-org/llama.cpp
         uses: actions/checkout@v4
