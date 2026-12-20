@@ -12,6 +12,8 @@ import sys
 import time
 from datetime import datetime
 
+from xray_artifacts import extract_hw_summary, fetch_xray_report
+
 
 DEFAULT_REPO = "warmstash/testing-faster-github-action-cache"
 ROLES = ("stock", "tuned", "warmstash")
@@ -134,6 +136,20 @@ def parse_hw(log: str) -> tuple[str, str]:
             cpu = body.split("=", 1)[1].strip()
         elif body.startswith("BENCH_ROOT_DISK=") and "${" not in body:
             disk = body.split("=", 1)[1].strip()
+        elif body.startswith("xray: ") and " vCPU," in body and "· / on " in body:
+            m_xr = re.match(
+                r"^xray:\s+(.+?)\s+\(\d+\s+vCPU,\s+[^)]+\)\s+·\s+/\s+on\s+(\S+)",
+                body,
+            )
+            if m_xr:
+                if cpu == "unknown":
+                    cpu = m_xr.group(1).strip()
+                if disk == "unknown":
+                    disk = m_xr.group(2).strip()
+        elif "CPU SKU mismatch: got '" in body and cpu == "unknown":
+            m_mis = re.search(r"CPU SKU mismatch: got '([^']+)'", body)
+            if m_mis:
+                cpu = m_mis.group(1).strip()
     if cpu == "unknown":
         m = re.search(r"Model name:\s+(.+)", log)
         if m:
@@ -146,13 +162,23 @@ def parse_hw(log: str) -> tuple[str, str]:
 
 
 def validate_matched_job(
+    repo: str,
+    run_id: int,
     arm: str,
     phase: str,
     prefix: str,
     target_cpu: str,
     log: str,
 ) -> tuple[str, str]:
-    cpu, disk = parse_hw(log)
+    xray_report = fetch_xray_report(repo, run_id, arm)
+    if xray_report:
+        hw = extract_hw_summary(xray_report)
+        cpu, disk = hw["cpu"], hw["disk"]
+        annotations = xray_report.get("annotations") or {}
+    else:
+        cpu, disk = parse_hw(log)
+        annotations = {}
+
     if target_cpu not in cpu:
         raise RuntimeError(f"Expected CPU '{target_cpu}' in {arm}/{phase}, got '{cpu}'")
 
@@ -161,15 +187,31 @@ def validate_matched_job(
             low = line.lower()
             if "commit warning:" in low or "##[warning]commit warning" in low:
                 raise RuntimeError(f"WarmStash commit warning in {phase}: {line.strip()}")
-        if phase in ("warm-clean", "warm-repeat"):
-            if "cache-hit=true" not in log or "exact-match=true" not in log:
-                raise RuntimeError(
-                    f"WarmStash {phase} missing cache-hit=true/exact-match=true for prefix {prefix}"
-                )
-        elif phase == "warm-incremental":
-            expected = f"restored-key={prefix}seed"
-            if expected not in log:
-                raise RuntimeError(f"WarmStash {phase} missing '{expected}'")
+        if annotations and "cache_hit" in annotations:
+            cache_hit = str(annotations.get("cache_hit", "")).lower()
+            exact_match = str(annotations.get("exact_match", "")).lower()
+            restored_key = str(annotations.get("restored_key", ""))
+            if phase in ("warm-clean", "warm-repeat"):
+                if cache_hit != "true" or exact_match != "true":
+                    raise RuntimeError(
+                        f"WarmStash {phase} missing cache_hit=true/exact_match=true in xray annotations (got {annotations})"
+                    )
+            elif phase == "warm-incremental":
+                expected = f"{prefix}seed"
+                if restored_key != expected:
+                    raise RuntimeError(
+                        f"WarmStash {phase} expected restored_key='{expected}', got '{restored_key}'"
+                    )
+        else:
+            if phase in ("warm-clean", "warm-repeat"):
+                if "cache-hit=true" not in log or "exact-match=true" not in log:
+                    raise RuntimeError(
+                        f"WarmStash {phase} missing cache-hit=true/exact-match=true for prefix {prefix}"
+                    )
+            elif phase == "warm-incremental":
+                expected = f"restored-key={prefix}seed"
+                if expected not in log:
+                    raise RuntimeError(f"WarmStash {phase} missing '{expected}'")
         if phase in ("cold", "warm-incremental"):
             if "Post phase completed successfully." not in log:
                 raise RuntimeError(f"WarmStash {phase} did not confirm post phase commit completion")
@@ -261,7 +303,7 @@ def run_phase(
                 )
 
             log = fetch_job_log(repo, jid)
-            cpu, disk = validate_matched_job(arm, phase, prefix, target_cpu, log)
+            cpu, disk = validate_matched_job(repo, rid, arm, phase, prefix, target_cpu, log)
             duration_s = dur_secs(job.get("started_at"), job.get("completed_at"))
             matched_done[arm] = {
                 "run_id": rid,

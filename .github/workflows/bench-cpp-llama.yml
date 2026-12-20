@@ -80,22 +80,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+
       - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
         env:
           TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
         run: |
-          MODEL=$(lscpu | awk -F: '/Model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
-          ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null || true)
-          ROOT_DISK=$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
-          echo "BENCH_CPU_MODEL=${MODEL:-unknown}"
-          echo "BENCH_ROOT_DISK=${ROOT_DISK:-unknown}"
-          if [ -n "$TARGET_CPU" ] && [[ "${MODEL:-}" != *"$TARGET_CPU"* ]]; then
-            echo "::notice::CPU SKU mismatch: got '${MODEL:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
-            exit 1
-          fi
-
-      - name: WarmStash X-Ray
-        uses: warmstash/xray@v1
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
+          exit 1
 
       - name: Checkout ggml-org/llama.cpp
         uses: actions/checkout@v4
@@ -104,19 +103,6 @@ jobs:
           ref: ${{ inputs.llama_sha }}
           path: llama
           fetch-depth: 1
-
-      - name: Fleet & storage snapshot
-        run: |
-          uname -a
-          cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/bios_version 2>/dev/null | tr '\n' ' '; echo
-          lscpu | grep -E 'Architecture|Model name|Vendor ID|CPU\(s\)|Thread|Core|Hypervisor|L[123] cache' || true
-          free -h
-          df -hT / /tmp /mnt /dev/shm "$GITHUB_WORKSPACE" 2>/dev/null || true
-          stat -c '%d %n' / /tmp /mnt /dev/shm "$GITHUB_WORKSPACE" 2>/dev/null || true
-          lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL,TRAN,ROTA,SCHED 2>/dev/null || lsblk -a
-          cp /proc/net/dev /tmp/bench_snap_0.net
-          cp /proc/diskstats /tmp/bench_snap_0.disk
-          cp /proc/meminfo /tmp/bench_snap_0.mem
 
       - name: Apply incremental edit
         if: inputs.phase == 'warm-incremental'
@@ -140,13 +126,6 @@ jobs:
           key: stock-${{ inputs.cache_key }}
           restore-keys: |
             stock-${{ inputs.restore_prefix }}
-
-      - name: Pre-Build snapshot
-        run: |
-          cp /proc/net/dev /tmp/bench_snap_1.net
-          cp /proc/diskstats /tmp/bench_snap_1.disk
-          cp /proc/meminfo /tmp/bench_snap_1.mem
-          stat -c '%.9Y %n' llama/src/llama-adapter.cpp llama/src/llama-hparams.cpp llama/CMakeLists.txt llama/build/build.ninja 2>/dev/null || true
 
       - name: CMake configure
         working-directory: llama
@@ -176,82 +155,27 @@ jobs:
           ctest --test-dir build --output-on-failure -j "$(nproc)" \
             -R "^(test-unicode|test-sampling|test-reasoning-budget|test-grammar-parser|test-grammar-integration|test-llama-grammar|test-batch-alloc|test-kv-cache|test-chat|test-server-component|test-json-schema-to-grammar|test-backend-tensor|test-backend-sched|test-alloc|test-gguf|test-llama-mmap)$"
 
-      - name: Post-Build telemetry
-        run: |
-          cp /proc/net/dev /tmp/bench_snap_2.net
-          cp /proc/diskstats /tmp/bench_snap_2.disk
-          cp /proc/meminfo /tmp/bench_snap_2.mem
-          python3 - << 'PYEOF'
-          def parse_net(p):
-              out = {}
-              for line in open(p):
-                  if ':' not in line: continue
-                  iface, rest = line.split(':', 1)
-                  iface = iface.strip()
-                  if iface == 'lo': continue
-                  cols = rest.split()
-                  out[iface] = (int(cols[0]), int(cols[8]))
-              return out
-          def parse_disk(p):
-              out = {}
-              for line in open(p):
-                  c = line.split()
-                  if len(c) < 13: continue
-                  dev = c[2]
-                  if dev.startswith(('loop', 'ram')): continue
-                  out[dev] = (int(c[3]), int(c[5]), int(c[7]), int(c[9]), int(c[12]))
-              return out
-          def parse_mem(p):
-              out = {}
-              for line in open(p):
-                  k, v = line.split(':', 1)
-                  if k in ('MemTotal', 'MemFree', 'MemAvailable', 'Buffers', 'Cached', 'Dirty', 'Writeback', 'Shmem', 'SwapTotal', 'SwapFree'):
-                      out[k] = int(v.strip().split()[0]) / 1024.0
-              return out
-          n = [parse_net(f'/tmp/bench_snap_{i}.net') for i in range(3)]
-          d = [parse_disk(f'/tmp/bench_snap_{i}.disk') for i in range(3)]
-          m = [parse_mem(f'/tmp/bench_snap_{i}.mem') for i in range(3)]
-          for label, a, b in [('0->1 Setup+CacheRestore', 0, 1), ('1->2 Build', 1, 2)]:
-              for k in sorted(n[b]):
-                  irx = max(0, n[b][k][0] - n[a].get(k, (0,0))[0]) / 1048576.0
-                  itx = max(0, n[b][k][1] - n[a].get(k, (0,0))[1]) / 1048576.0
-                  print(f'NET_IFACE {label} [{k}]: rx={irx:.2f} MiB, tx={itx:.2f} MiB')
-              rx = sum(max(0, n[b][k][0] - n[a].get(k, (0,0))[0]) for k in n[b]) / 1048576.0
-              tx = sum(max(0, n[b][k][1] - n[a].get(k, (0,0))[1]) for k in n[b]) / 1048576.0
-              print(f'NET {label}: rx={rx:.2f} MiB, tx={tx:.2f} MiB')
-              for dev in d[b]:
-                  x0 = d[a].get(dev, (0,0,0,0,0))
-                  x1 = d[b][dev]
-                  r_op, r_mib, w_op, w_mib, io_ms = (x1[0]-x0[0], (x1[1]-x0[1])*512/1048576.0, x1[2]-x0[2], (x1[3]-x0[3])*512/1048576.0, x1[4]-x0[4])
-                  if r_mib > 0.1 or w_mib > 0.1 or io_ms > 5:
-                      print(f'DISK {label} [{dev}]: read={r_mib:.2f} MiB ({r_op} ops), write={w_mib:.2f} MiB ({w_op} ops), io_ms={io_ms}')
-          for i in range(3):
-              mi = m[i]
-              print(f'MEM snap={i}: Avail={mi.get("MemAvailable",0):.0f} MiB, Cached={mi.get("Cached",0):.0f} MiB, Dirty={mi.get("Dirty",0):.1f} MiB, Shmem={mi.get("Shmem",0):.0f} MiB, SwapUsed={mi.get("SwapTotal",0)-mi.get("SwapFree",0):.0f} MiB')
-          PYEOF
-
   baseline-tuned:
     name: Baseline Tuned (actions/cache + mtime)
     if: ${{ inputs.run_baseline_tuned }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+
       - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
         env:
           TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
         run: |
-          MODEL=$(lscpu | awk -F: '/Model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
-          ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null || true)
-          ROOT_DISK=$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
-          echo "BENCH_CPU_MODEL=${MODEL:-unknown}"
-          echo "BENCH_ROOT_DISK=${ROOT_DISK:-unknown}"
-          if [ -n "$TARGET_CPU" ] && [[ "${MODEL:-}" != *"$TARGET_CPU"* ]]; then
-            echo "::notice::CPU SKU mismatch: got '${MODEL:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
-            exit 1
-          fi
-
-      - name: WarmStash X-Ray
-        uses: warmstash/xray@v1
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
+          exit 1
 
       - name: Checkout ggml-org/llama.cpp (full history for mtime restore)
         uses: actions/checkout@v4
@@ -260,19 +184,6 @@ jobs:
           ref: ${{ inputs.llama_sha }}
           path: llama
           fetch-depth: 0
-
-      - name: Fleet & storage snapshot
-        run: |
-          uname -a
-          cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/bios_version 2>/dev/null | tr '\n' ' '; echo
-          lscpu | grep -E 'Architecture|Model name|Vendor ID|CPU\(s\)|Thread|Core|Hypervisor|L[123] cache' || true
-          free -h
-          df -hT / /tmp /mnt /dev/shm "$GITHUB_WORKSPACE" 2>/dev/null || true
-          stat -c '%d %n' / /tmp /mnt /dev/shm "$GITHUB_WORKSPACE" 2>/dev/null || true
-          lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL,TRAN,ROTA,SCHED 2>/dev/null || lsblk -a
-          cp /proc/net/dev /tmp/bench_snap_0.net
-          cp /proc/diskstats /tmp/bench_snap_0.disk
-          cp /proc/meminfo /tmp/bench_snap_0.mem
 
       - name: Apply incremental edit
         if: inputs.phase == 'warm-incremental'
@@ -319,7 +230,6 @@ jobs:
                   skipped += 1
           print(f'git-restore-mtime: tracked={total_tracked} restored={restored} skipped={skipped} unmatched={len(remaining)}')
           PYEOF
-          stat -c '%.9Y %n' llama/src/llama-adapter.cpp llama/src/llama-hparams.cpp llama/CMakeLists.txt 2>/dev/null || true
 
       - name: Install build dependencies
         run: |
@@ -335,13 +245,6 @@ jobs:
           key: tuned-${{ inputs.cache_key }}
           restore-keys: |
             tuned-${{ inputs.restore_prefix }}
-
-      - name: Pre-Build snapshot
-        run: |
-          cp /proc/net/dev /tmp/bench_snap_1.net
-          cp /proc/diskstats /tmp/bench_snap_1.disk
-          cp /proc/meminfo /tmp/bench_snap_1.mem
-          stat -c '%.9Y %n' llama/src/llama-adapter.cpp llama/src/llama-hparams.cpp llama/CMakeLists.txt llama/build/build.ninja 2>/dev/null || true
 
       - name: CMake configure
         working-directory: llama
@@ -371,82 +274,27 @@ jobs:
           ctest --test-dir build --output-on-failure -j "$(nproc)" \
             -R "^(test-unicode|test-sampling|test-reasoning-budget|test-grammar-parser|test-grammar-integration|test-llama-grammar|test-batch-alloc|test-kv-cache|test-chat|test-server-component|test-json-schema-to-grammar|test-backend-tensor|test-backend-sched|test-alloc|test-gguf|test-llama-mmap)$"
 
-      - name: Post-Build telemetry
-        run: |
-          cp /proc/net/dev /tmp/bench_snap_2.net
-          cp /proc/diskstats /tmp/bench_snap_2.disk
-          cp /proc/meminfo /tmp/bench_snap_2.mem
-          python3 - << 'PYEOF'
-          def parse_net(p):
-              out = {}
-              for line in open(p):
-                  if ':' not in line: continue
-                  iface, rest = line.split(':', 1)
-                  iface = iface.strip()
-                  if iface == 'lo': continue
-                  cols = rest.split()
-                  out[iface] = (int(cols[0]), int(cols[8]))
-              return out
-          def parse_disk(p):
-              out = {}
-              for line in open(p):
-                  c = line.split()
-                  if len(c) < 13: continue
-                  dev = c[2]
-                  if dev.startswith(('loop', 'ram')): continue
-                  out[dev] = (int(c[3]), int(c[5]), int(c[7]), int(c[9]), int(c[12]))
-              return out
-          def parse_mem(p):
-              out = {}
-              for line in open(p):
-                  k, v = line.split(':', 1)
-                  if k in ('MemTotal', 'MemFree', 'MemAvailable', 'Buffers', 'Cached', 'Dirty', 'Writeback', 'Shmem', 'SwapTotal', 'SwapFree'):
-                      out[k] = int(v.strip().split()[0]) / 1024.0
-              return out
-          n = [parse_net(f'/tmp/bench_snap_{i}.net') for i in range(3)]
-          d = [parse_disk(f'/tmp/bench_snap_{i}.disk') for i in range(3)]
-          m = [parse_mem(f'/tmp/bench_snap_{i}.mem') for i in range(3)]
-          for label, a, b in [('0->1 Setup+CacheRestore', 0, 1), ('1->2 Build', 1, 2)]:
-              for k in sorted(n[b]):
-                  irx = max(0, n[b][k][0] - n[a].get(k, (0,0))[0]) / 1048576.0
-                  itx = max(0, n[b][k][1] - n[a].get(k, (0,0))[1]) / 1048576.0
-                  print(f'NET_IFACE {label} [{k}]: rx={irx:.2f} MiB, tx={itx:.2f} MiB')
-              rx = sum(max(0, n[b][k][0] - n[a].get(k, (0,0))[0]) for k in n[b]) / 1048576.0
-              tx = sum(max(0, n[b][k][1] - n[a].get(k, (0,0))[1]) for k in n[b]) / 1048576.0
-              print(f'NET {label}: rx={rx:.2f} MiB, tx={tx:.2f} MiB')
-              for dev in d[b]:
-                  x0 = d[a].get(dev, (0,0,0,0,0))
-                  x1 = d[b][dev]
-                  r_op, r_mib, w_op, w_mib, io_ms = (x1[0]-x0[0], (x1[1]-x0[1])*512/1048576.0, x1[2]-x0[2], (x1[3]-x0[3])*512/1048576.0, x1[4]-x0[4])
-                  if r_mib > 0.1 or w_mib > 0.1 or io_ms > 5:
-                      print(f'DISK {label} [{dev}]: read={r_mib:.2f} MiB ({r_op} ops), write={w_mib:.2f} MiB ({w_op} ops), io_ms={io_ms}')
-          for i in range(3):
-              mi = m[i]
-              print(f'MEM snap={i}: Avail={mi.get("MemAvailable",0):.0f} MiB, Cached={mi.get("Cached",0):.0f} MiB, Dirty={mi.get("Dirty",0):.1f} MiB, Shmem={mi.get("Shmem",0):.0f} MiB, SwapUsed={mi.get("SwapTotal",0)-mi.get("SwapFree",0):.0f} MiB')
-          PYEOF
-
   warmstash:
     name: WarmStash (warmstash/cache@v1)
     if: ${{ inputs.run_warmstash }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+
       - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
         env:
           TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
         run: |
-          MODEL=$(lscpu | awk -F: '/Model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}')
-          ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null || true)
-          ROOT_DISK=$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
-          echo "BENCH_CPU_MODEL=${MODEL:-unknown}"
-          echo "BENCH_ROOT_DISK=${ROOT_DISK:-unknown}"
-          if [ -n "$TARGET_CPU" ] && [[ "${MODEL:-}" != *"$TARGET_CPU"* ]]; then
-            echo "::notice::CPU SKU mismatch: got '${MODEL:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
-            exit 1
-          fi
-
-      - name: WarmStash X-Ray
-        uses: warmstash/xray@v1
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/build."
+          exit 1
 
       - name: Checkout ggml-org/llama.cpp
         uses: actions/checkout@v4
@@ -455,19 +303,6 @@ jobs:
           ref: ${{ inputs.llama_sha }}
           path: llama
           fetch-depth: 1
-
-      - name: Fleet & storage snapshot
-        run: |
-          uname -a
-          cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/bios_version 2>/dev/null | tr '\n' ' '; echo
-          lscpu | grep -E 'Architecture|Model name|Vendor ID|CPU\(s\)|Thread|Core|Hypervisor|L[123] cache' || true
-          free -h
-          df -hT / /tmp /mnt /dev/shm "$GITHUB_WORKSPACE" 2>/dev/null || true
-          stat -c '%d %n' / /tmp /mnt /dev/shm "$GITHUB_WORKSPACE" 2>/dev/null || true
-          lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL,TRAN,ROTA,SCHED 2>/dev/null || lsblk -a
-          cp /proc/net/dev /tmp/bench_snap_0.net
-          cp /proc/diskstats /tmp/bench_snap_0.disk
-          cp /proc/meminfo /tmp/bench_snap_0.mem
 
       - name: Apply incremental edit
         if: inputs.phase == 'warm-incremental'
@@ -498,13 +333,13 @@ jobs:
             /home/runner/.ccache
             ${{ github.workspace }}/llama/build
 
-      - name: Pre-Build snapshot
+      - name: Record cache telemetry
         run: |
-          cp /proc/net/dev /tmp/bench_snap_1.net
-          cp /proc/diskstats /tmp/bench_snap_1.disk
-          cp /proc/meminfo /tmp/bench_snap_1.mem
+          xray annotate \
+            "cache_hit=${{ steps.warmstash-cache.outputs.cache-hit }}" \
+            "exact_match=${{ steps.warmstash-cache.outputs.exact-match }}" \
+            "restored_key=${{ steps.warmstash-cache.outputs.restored-key }}" || true
           echo "warmstash cache-hit=${{ steps.warmstash-cache.outputs.cache-hit }} exact-match=${{ steps.warmstash-cache.outputs.exact-match }} restored-key=${{ steps.warmstash-cache.outputs.restored-key }}"
-          stat -c '%.9Y %n' llama/src/llama-adapter.cpp llama/src/llama-hparams.cpp llama/CMakeLists.txt llama/build/build.ninja 2>/dev/null || true
 
       - name: CMake configure
         working-directory: llama
@@ -533,57 +368,3 @@ jobs:
         run: |
           ctest --test-dir build --output-on-failure -j "$(nproc)" \
             -R "^(test-unicode|test-sampling|test-reasoning-budget|test-grammar-parser|test-grammar-integration|test-llama-grammar|test-batch-alloc|test-kv-cache|test-chat|test-server-component|test-json-schema-to-grammar|test-backend-tensor|test-backend-sched|test-alloc|test-gguf|test-llama-mmap)$"
-
-      - name: Post-Build telemetry
-        run: |
-          cp /proc/net/dev /tmp/bench_snap_2.net
-          cp /proc/diskstats /tmp/bench_snap_2.disk
-          cp /proc/meminfo /tmp/bench_snap_2.mem
-          python3 - << 'PYEOF'
-          def parse_net(p):
-              out = {}
-              for line in open(p):
-                  if ':' not in line: continue
-                  iface, rest = line.split(':', 1)
-                  iface = iface.strip()
-                  if iface == 'lo': continue
-                  cols = rest.split()
-                  out[iface] = (int(cols[0]), int(cols[8]))
-              return out
-          def parse_disk(p):
-              out = {}
-              for line in open(p):
-                  c = line.split()
-                  if len(c) < 13: continue
-                  dev = c[2]
-                  if dev.startswith(('loop', 'ram')): continue
-                  out[dev] = (int(c[3]), int(c[5]), int(c[7]), int(c[9]), int(c[12]))
-              return out
-          def parse_mem(p):
-              out = {}
-              for line in open(p):
-                  k, v = line.split(':', 1)
-                  if k in ('MemTotal', 'MemFree', 'MemAvailable', 'Buffers', 'Cached', 'Dirty', 'Writeback', 'Shmem', 'SwapTotal', 'SwapFree'):
-                      out[k] = int(v.strip().split()[0]) / 1024.0
-              return out
-          n = [parse_net(f'/tmp/bench_snap_{i}.net') for i in range(3)]
-          d = [parse_disk(f'/tmp/bench_snap_{i}.disk') for i in range(3)]
-          m = [parse_mem(f'/tmp/bench_snap_{i}.mem') for i in range(3)]
-          for label, a, b in [('0->1 Setup+CacheRestore', 0, 1), ('1->2 Build', 1, 2)]:
-              for k in sorted(n[b]):
-                  irx = max(0, n[b][k][0] - n[a].get(k, (0,0))[0]) / 1048576.0
-                  itx = max(0, n[b][k][1] - n[a].get(k, (0,0))[1]) / 1048576.0
-                  print(f'NET_IFACE {label} [{k}]: rx={irx:.2f} MiB, tx={itx:.2f} MiB')
-              rx = sum(max(0, n[b][k][0] - n[a].get(k, (0,0))[0]) for k in n[b]) / 1048576.0
-              tx = sum(max(0, n[b][k][1] - n[a].get(k, (0,0))[1]) for k in n[b]) / 1048576.0
-              print(f'NET {label}: rx={rx:.2f} MiB, tx={tx:.2f} MiB')
-              for dev in d[b]:
-                  x0 = d[a].get(dev, (0,0,0,0,0))
-                  x1 = d[b][dev]
-                  r_op, r_mib, w_op, w_mib, io_ms = (x1[0]-x0[0], (x1[1]-x0[1])*512/1048576.0, x1[2]-x0[2], (x1[3]-x0[3])*512/1048576.0, x1[4]-x0[4])
-                  if r_mib > 0.1 or w_mib > 0.1 or io_ms > 5:
-                      print(f'DISK {label} [{dev}]: read={r_mib:.2f} MiB ({r_op} ops), write={w_mib:.2f} MiB ({w_op} ops), io_ms={io_ms}')
-          for i in range(3):
-              mi = m[i]
-              print(f'MEM snap={i}: Avail={mi.get("MemAvailable",0):.0f} MiB, Cached={mi.get("Cached",0):.0f} MiB, Dirty={mi.get("Dirty",0):.1f} MiB, Shmem={mi.get("Shmem",0):.0f} MiB, SwapUsed={mi.get("SwapTotal",0)-mi.get("SwapFree",0):.0f} MiB')
-          PYEOF

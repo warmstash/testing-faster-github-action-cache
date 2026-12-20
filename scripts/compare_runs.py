@@ -10,6 +10,8 @@ import subprocess
 import sys
 from datetime import datetime
 
+from xray_artifacts import extract_hw_summary, fetch_xray_report, summarize_xray_job
+
 
 DEFAULT_REPO = "warmstash/testing-faster-github-action-cache"
 APT_BUCKETS = {"Install Linux dependencies", "Install build dependencies"}
@@ -73,6 +75,12 @@ def fetch_job_hw(repo: str, job_id: int) -> tuple[str, str]:
         m = re.search(r"Model name:\s+(.+)", log)
         if m:
             cpu = m.group(1).strip()
+        else:
+            m_xr = re.search(r"xray:\s+(.+?)\s+\(\d+\s+vCPU,\s+[^)]+\)\s+·\s+/\s+on\s+(\S+)", log)
+            if m_xr:
+                cpu = m_xr.group(1).strip()
+                if disk == "unknown":
+                    disk = m_xr.group(2).strip()
     if disk == "unknown":
         d2 = re.search(r"DISK 0->1 [^\[]+\[([^\]]+)\]", log)
         if d2:
@@ -80,7 +88,9 @@ def fetch_job_hw(repo: str, job_id: int) -> tuple[str, str]:
     return cpu, disk
 
 
-def _parse_job_record(repo: str, run_id: str, job: dict, fetch_hw: bool) -> dict:
+def _parse_job_record(
+    repo: str, run_id: str, role: str, job: dict, fetch_hw: bool
+) -> dict:
     steps = [
         {
             "number": s.get("number"),
@@ -91,7 +101,14 @@ def _parse_job_record(repo: str, run_id: str, job: dict, fetch_hw: bool) -> dict
         for s in job.get("steps", [])
     ]
     jid = int(job["id"])
-    cpu, disk = fetch_job_hw(repo, jid) if fetch_hw else ("unknown", "unknown")
+    xray_report = fetch_xray_report(repo, run_id, role) if fetch_hw else None
+    hw_info = extract_hw_summary(xray_report) if xray_report else None
+    if hw_info:
+        cpu, disk = hw_info["cpu"], hw_info["disk"]
+    elif fetch_hw:
+        cpu, disk = fetch_job_hw(repo, jid)
+    else:
+        cpu, disk = "unknown", "unknown"
     return {
         "id": jid,
         "run_id": run_id,
@@ -101,6 +118,8 @@ def _parse_job_record(repo: str, run_id: str, job: dict, fetch_hw: bool) -> dict
         "duration_s": dur_secs(job.get("started_at"), job.get("completed_at")),
         "cpu": cpu,
         "disk": disk,
+        "hw": hw_info,
+        "xray": xray_report,
         "steps": steps,
     }
 
@@ -140,7 +159,7 @@ def fetch_jobs(repo: str, spec: str) -> tuple[dict[str, dict], list[str]]:
             if chosen is None and candidates:
                 chosen = candidates[0]
             if chosen:
-                jobs[role] = _parse_job_record(repo, rid, chosen, fetch_hw=True)
+                jobs[role] = _parse_job_record(repo, rid, role, chosen, fetch_hw=True)
         return jobs, run_ids_used
 
     for rid in tokens:
@@ -154,17 +173,27 @@ def fetch_jobs(repo: str, spec: str) -> tuple[dict[str, dict], list[str]]:
             if prev is None or (
                 prev.get("conclusion") != "success" and job.get("conclusion") == "success"
             ):
-                jobs[role] = _parse_job_record(repo, rid, job, fetch_hw=False)
+                jobs[role] = _parse_job_record(repo, rid, role, job, fetch_hw=False)
 
     for role, job in list(jobs.items()):
-        cpu, disk = fetch_job_hw(repo, job["id"])
-        job["cpu"] = cpu
-        job["disk"] = disk
+        xray_report = fetch_xray_report(repo, job["run_id"], role)
+        if xray_report:
+            hw_info = extract_hw_summary(xray_report)
+            job["xray"] = xray_report
+            job["hw"] = hw_info
+            job["cpu"] = hw_info["cpu"]
+            job["disk"] = hw_info["disk"]
+        else:
+            cpu, disk = fetch_job_hw(repo, job["id"])
+            job["cpu"] = cpu
+            job["disk"] = disk
     return jobs, run_ids_used
 
 
 def canonical_bucket(step_name: str) -> str:
     low = step_name.strip().lower()
+    if low in ("pre warmstash x-ray", "warmstash x-ray", "post warmstash x-ray"):
+        return "WarmStash X-Ray"
     if low == "cpu sku gate":
         return "CPU SKU Gate"
     if low == "set up job":
@@ -175,6 +204,8 @@ def canonical_bucket(step_name: str) -> str:
         return "Cache Pre"
     if "checkout" in low:
         return "Post Checkout" if low.startswith("post ") else "Checkout"
+    if low == "record cache telemetry":
+        return "Record cache telemetry"
     if low == "fleet & storage snapshot":
         return "Fleet & storage snapshot"
     if "apply incremental edit" in low:
@@ -420,7 +451,121 @@ def render_phase(
         lines.append("")
     lines.append("</details>")
     lines.append("")
+
+    xray_lines = render_xray_comparison(jobs)
+    if xray_lines:
+        lines.extend(xray_lines)
     return lines
+
+
+def _fmt_xray_step_cell(step: dict | None) -> str:
+    if not step:
+        return "—"
+    dur = float(step.get("duration_ms") or 0) / 1000.0
+    cs = float(step.get("cpu_core_seconds") or 0.0)
+    ram = int(step.get("peak_mem_used_mib") or 0)
+    shm = int(step.get("peak_mem_shmem_mib") or 0)
+    dr = float(step.get("disk_read_mib") or 0.0)
+    dw = float(step.get("disk_write_mib") or 0.0)
+    io_ms = int(step.get("disk_io_ms") or 0)
+    rx = float(step.get("net_rx_mib") or 0.0)
+    tx = float(step.get("net_tx_mib") or 0.0)
+    badge = step.get("bottleneck_badge") or "none"
+    shm_note = f" shm={shm}" if shm > 0 else ""
+    io_note = f" {io_ms}ms" if io_ms > 0 else ""
+    return f"{dur:.1f}s · {cs:.1f}cs · {ram}M{shm_note} · D:{dr:.0f}/{dw:.0f}M{io_note} · N:{rx:.0f}/{tx:.0f}M · `{badge}`"
+
+
+def render_xray_comparison(jobs: dict[str, dict]) -> list[str]:
+    present_roles = [r for r in ROLES if jobs.get(r) and jobs[r].get("xray")]
+    if not present_roles:
+        return []
+
+    role_titles = {"stock": "Stock", "tuned": "Tuned", "warmstash": "WarmStash"}
+    summaries = {r: summarize_xray_job(jobs[r]["xray"]) for r in present_roles}
+    hws = {r: extract_hw_summary(jobs[r]["xray"]) for r in present_roles}
+
+    out = ["### X-Ray Hardware & Kernel Parity", ""]
+    out.append("| Arm | CPU | SKU | Cores | Kernel | Root Disk (Transport) | EROFS / Overlay | `/mnt` NVMe |")
+    out.append("| :--- | :--- | :--- | ---: | :--- | :--- | :--- | :--- |")
+    for r in present_roles:
+        h = hws[r]
+        out.append(
+            f"| {role_titles[r]} | `{h['cpu']}` | `{h['sku_key']}` | {h['cores']} | `{h['kernel']}` | "
+            f"`{h['disk']}` (`{h['transport']}`) | `{h['erofs']}` / `{h['overlay']}` | `{h['mnt_nvme']}` |"
+        )
+    out.append("")
+
+    out.extend(["### 3-Way Resource Footprint Comparison (X-Ray)", ""])
+    hdr = "| Metric | " + " | ".join(role_titles[r] for r in present_roles) + " |"
+    sep = "| :--- | " + " | ".join("---:" for _ in present_roles) + " |"
+    out.extend([hdr, sep])
+
+    def add_row(label: str, fn) -> None:
+        out.append("| " + label + " | " + " | ".join(fn(summaries[r]) for r in present_roles) + " |")
+
+    add_row("Wall-Clock", lambda s: f"{s['wall_s']:.1f}s")
+    add_row("Compute (Core-s · Avg / p95)", lambda s: f"{s['core_s']:.1f}cs · {s['avg_cores']:.2f}/{s['p95_cores']:.2f}")
+    add_row("Peak RAM / Peak Shmem", lambda s: f"{s['peak_ram_mib']} / {s['peak_shmem_mib']} MiB")
+    add_row("Disk R / W (Active io_ms)", lambda s: f"{s['disk_read_mib']:.1f} / {s['disk_write_mib']:.1f} MiB ({s['disk_io_ms']} ms)")
+    add_row("Workspace Growth (+Δ)", lambda s: f"{s['workspace_growth_mib']} MiB")
+    add_row("Net RX / TX (incl. Cache Save)", lambda s: f"{s['net_rx_mib']:.1f} / {s['net_tx_mib']:.1f} MiB")
+    add_row("Top Bottleneck", lambda s: f"`{s['top_bottleneck']}`")
+    add_row(
+        "Annotations",
+        lambda s: ", ".join(f"`{k}={v}`" for k, v in sorted(s["annotations"].items())) or "—",
+    )
+    out.append("")
+
+    if any(summaries[r]["disk_devices"] for r in present_roles):
+        out.extend(["**Per-Device Disk I/O:**"])
+        for r in present_roles:
+            devs = summaries[r]["disk_devices"]
+            if not devs:
+                continue
+            parts = [
+                f"`{d.get('device')}` ({d.get('transport')}): R={float(d.get('read_mib') or 0):.1f}M ({d.get('read_ops', 0)} ops) / W={float(d.get('write_mib') or 0):.1f}M ({d.get('write_ops', 0)} ops), {d.get('io_ms', 0)} ms"
+                for d in devs
+            ]
+            out.append(f"- **{role_titles[r]}:** " + " · ".join(parts))
+        out.append("")
+
+    step_maps: dict[str, dict[str, dict]] = {}
+    step_orders: list[list[str]] = []
+    for r in present_roles:
+        m: dict[str, dict] = {}
+        order: list[str] = []
+        for st in jobs[r]["xray"].get("steps") or []:
+            if st.get("skipped"):
+                continue
+            b = canonical_bucket(st.get("name", ""))
+            if b not in m:
+                m[b] = st
+                order.append(b)
+        step_maps[r] = m
+        step_orders.append(order)
+
+    merged_steps = merge_step_order(step_orders)
+    if merged_steps:
+        out.extend(["### Per-Step Resource Breakdown (X-Ray)", ""])
+        out.append("| Step | " + " | ".join(role_titles[r] for r in present_roles) + " |")
+        out.append("| :--- | " + " | ".join(":---" for _ in present_roles) + " |")
+        for b in merged_steps:
+            cells = [_fmt_xray_step_cell(step_maps[r].get(b)) for r in present_roles]
+            out.append(f"| {b} | " + " | ".join(cells) + " |")
+        out.append("")
+
+    if any(summaries[r]["findings"] for r in present_roles):
+        out.extend(["### Diagnostic Findings (X-Ray)", ""])
+        for r in present_roles:
+            f_list = summaries[r]["findings"]
+            if not f_list:
+                continue
+            items = ", ".join(f"`{f.get('id')}` ({f.get('severity')}: {f.get('title')})" for f in f_list)
+            out.append(f"- **{role_titles[r]}:** {items}")
+        out.append("")
+
+    return out
 
 
 def main() -> int:
