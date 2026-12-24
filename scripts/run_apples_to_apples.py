@@ -226,20 +226,22 @@ def run_phase(
     prefix: str,
     target_cpu: str,
     max_attempts: int,
+    arms: list[str] | None = None,
     adopted_runs: list[int] | None = None,
 ) -> dict[str, dict]:
+    active_arms = list(arms) if arms else list(ROLES)
     wf_phase = "warm-clean" if phase == "warm-repeat" else phase
     cache_key = f"{prefix}inc1" if phase == "warm-incremental" else f"{prefix}seed"
 
     matched_done: dict[str, dict] = {}
     in_flight: dict[str, int] = {}
-    attempts = {role: 0 for role in ROLES}
+    attempts = {role: 0 for role in active_arms}
 
-    print(f"[{workflow}] === Phase {phase} (key={cache_key}, target='{target_cpu}') ===", flush=True)
+    print(f"[{workflow}] === Phase {phase} (key={cache_key}, arms={active_arms}, target='{target_cpu}') ===", flush=True)
     for rid in adopted_runs or []:
         for job in fetch_run_jobs(repo, rid):
             arm = classify_job(job.get("name", ""))
-            if not arm or arm in matched_done:
+            if not arm or arm not in active_arms or arm in matched_done:
                 continue
             status = job.get("status")
             conclusion = job.get("conclusion")
@@ -251,8 +253,8 @@ def run_phase(
                     flush=True,
                 )
 
-    while len(matched_done) < len(ROLES):
-        needed = [r for r in ROLES if r not in matched_done and r not in in_flight]
+    while len(matched_done) < len(active_arms):
+        needed = [r for r in active_arms if r not in matched_done and r not in in_flight]
         if needed:
             for r in needed:
                 attempts[r] += 1
@@ -347,6 +349,18 @@ def main() -> int:
         choices=["cold", "warm-clean", "warm-repeat", "warm-incremental"],
         help="Ordered phases to run",
     )
+    parser.add_argument(
+        "--arms",
+        nargs="+",
+        default=list(ROLES),
+        choices=list(ROLES),
+        help="Benchmark arms to run (default: stock tuned warmstash)",
+    )
+    parser.add_argument(
+        "--skip-compare",
+        action="store_true",
+        help="Skip invoking compare_runs.py after phases finish",
+    )
     parser.add_argument("--max-attempts", type=int, default=12, help="Max dispatch attempts per arm per phase")
     parser.add_argument(
         "--adopt",
@@ -358,6 +372,7 @@ def main() -> int:
     parser.add_argument("--out", default="", help="Optional markdown report path")
     parser.add_argument("--manifest", default="", help="Optional JSON manifest output path")
     args = parser.parse_args()
+    active_arms = list(dict.fromkeys(args.arms))
 
     adopt_map: dict[str, list[int]] = {}
     for item in args.adopt:
@@ -370,6 +385,7 @@ def main() -> int:
         "workflow": args.workflow,
         "target_cpu": args.target_cpu,
         "prefix": args.prefix,
+        "arms": active_arms,
         "phases": {},
     }
 
@@ -381,10 +397,14 @@ def main() -> int:
             args.prefix,
             args.target_cpu,
             args.max_attempts,
+            active_arms,
             adopt_map.get(phase),
         )
         manifest["phases"][phase] = matched
         save_manifest(args.manifest, manifest)
+
+    if args.skip_compare:
+        return 0
 
     phase_flag_map = {
         "cold": "--cold",
@@ -400,7 +420,7 @@ def main() -> int:
     ]
     for phase in args.phases:
         spec = ",".join(
-            f"{role}={manifest['phases'][phase][role]['run_id']}" for role in ROLES
+            f"{role}={manifest['phases'][phase][role]['run_id']}" for role in active_arms
         )
         compare_cmd.extend([phase_flag_map[phase], spec])
     if args.title:
