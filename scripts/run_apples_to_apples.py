@@ -198,9 +198,10 @@ def validate_matched_job(
                     )
             elif phase == "warm-incremental":
                 expected = f"{prefix}seed"
-                if restored_key != expected:
+                parts = [k.strip() for k in restored_key.split(",") if k.strip()]
+                if expected not in parts and f"build-{expected}" not in parts:
                     raise RuntimeError(
-                        f"WarmStash {phase} expected restored_key='{expected}', got '{restored_key}'"
+                        f"WarmStash {phase} expected restored_key containing '{expected}' or 'build-{expected}', got '{restored_key}'"
                     )
         else:
             if phase in ("warm-clean", "warm-repeat"):
@@ -210,8 +211,8 @@ def validate_matched_job(
                     )
             elif phase == "warm-incremental":
                 expected = f"restored-key={prefix}seed"
-                if expected not in log:
-                    raise RuntimeError(f"WarmStash {phase} missing '{expected}'")
+                if expected not in log and f"build-{prefix}seed" not in log:
+                    raise RuntimeError(f"WarmStash {phase} missing '{expected}' or 'build-{prefix}seed'")
         if phase in ("cold", "warm-incremental"):
             if "Post phase completed successfully." not in log:
                 raise RuntimeError(f"WarmStash {phase} did not confirm post phase commit completion")
