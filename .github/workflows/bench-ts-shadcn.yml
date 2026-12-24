@@ -439,7 +439,7 @@ jobs:
           restore-keys: ${{ inputs.restore_prefix }}
           normalize-git-mtimes: ${{ inputs.warmstash_mtime_mode }}
           ram-cache-ratio: '0.35'
-          warmstashd-version: 'v0.1.25'
+          warmstashd-version: 'v0.1.26'
           split-readonly-deps: true
           path: |
             ${{ github.workspace }}/ui/node_modules
