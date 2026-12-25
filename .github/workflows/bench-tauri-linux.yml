@@ -89,6 +89,7 @@ jobs:
         with:
           artifact-name: xray-${{ github.job }}
           artifact-retention-days: 14
+          upload-report: true
 
       - name: CPU SKU Gate
         if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
@@ -171,6 +172,7 @@ jobs:
         with:
           artifact-name: xray-${{ github.job }}
           artifact-retention-days: 14
+          upload-report: true
 
       - name: CPU SKU Gate
         if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
@@ -289,6 +291,7 @@ jobs:
         with:
           artifact-name: xray-${{ github.job }}
           artifact-retention-days: 14
+          upload-report: true
 
       - name: CPU SKU Gate
         if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
@@ -338,7 +341,7 @@ jobs:
           restore-keys: ${{ inputs.restore_prefix }}
           normalize-git-mtimes: ${{ inputs.warmstash_mtime_mode }}
           ram-cache-ratio: '0.35'
-          warmstashd-version: 'v0.1.27'
+          warmstashd-version: 'v0.1.28'
           split-readonly-deps: true
           path: |
             /home/runner/.cargo/registry/index
