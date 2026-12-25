@@ -331,7 +331,7 @@ jobs:
           restore-keys: ${{ inputs.restore_prefix }}
           normalize-git-mtimes: ${{ inputs.warmstash_mtime_mode }}
           ram-cache-ratio: '0.35'
-          warmstashd-version: 'v0.1.30'
+          warmstashd-version: 'v0.1.34'
           path: |
             /home/runner/.ccache
             ${{ github.workspace }}/llama/build
