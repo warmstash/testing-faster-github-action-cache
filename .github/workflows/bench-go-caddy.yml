@@ -1,0 +1,302 @@
+name: Benchmark caddyserver/caddy (Go Linux x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Benchmark phase"
+        required: true
+        type: choice
+        options:
+          - cold
+          - warm-clean
+          - warm-incremental
+      cache_key:
+        description: "Primary cache key"
+        required: true
+        type: string
+        default: "bench-go-caddy-v1-seed"
+      restore_prefix:
+        description: "Restore key prefix"
+        required: true
+        type: string
+        default: "bench-go-caddy-v1-"
+      server_url:
+        description: "Optional WarmStash server URL override (defaults to warmstash/cache@v1 built-in default)"
+        required: false
+        type: string
+        default: ""
+      caddy_sha:
+        description: "Pinned caddyserver/caddy commit SHA"
+        required: false
+        type: string
+        default: "924e3b48b230200990ddb96c48912d2a6cff21b9"
+      warmstash_mtime_mode:
+        description: "WarmStash Git mtime normalization mode"
+        required: false
+        type: choice
+        default: "off"
+        options:
+          - "off"
+          - clean-dirs
+          - files
+      target_cpu:
+        description: "Optional CPU Model name substring pin for apples-to-apples runs (e.g. 'Xeon(R) 6975P-C'); non-matching runners fail fast before checkout/cache"
+        required: false
+        type: string
+        default: ""
+      run_baseline_stock:
+        description: "Run Baseline Stock (actions/cache go/pkg/mod only)"
+        required: false
+        type: boolean
+        default: true
+      run_baseline_tuned:
+        description: "Run Baseline Tuned (actions/cache go/pkg/mod + go-build)"
+        required: false
+        type: boolean
+        default: true
+      run_warmstash:
+        description: "Run WarmStash (warmstash/cache@v1)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+jobs:
+  baseline-stock:
+    name: Baseline Stock (go/pkg/mod only)
+    if: ${{ inputs.run_baseline_stock }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: "-tags=nobadger,nomysql,nopgx"
+      GOMODCACHE: /home/runner/go/pkg/mod
+      GOCACHE: /home/runner/.cache/go-build
+    steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+          upload-report: true
+
+      - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
+        run: |
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/cache."
+          exit 1
+
+      - name: Checkout caddyserver/caddy
+        uses: actions/checkout@v4
+        with:
+          repository: caddyserver/caddy
+          ref: ${{ inputs.caddy_sha }}
+          path: caddy
+          fetch-depth: 1
+
+      - name: Apply incremental edit
+        if: inputs.phase == 'warm-incremental'
+        env:
+          CACHE_KEY: ${{ inputs.cache_key }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          key = os.environ["CACHE_KEY"]
+          p = "caddy/caddyconfig/caddyfile/lexer.go"
+          with open(p, "a", encoding="utf-8") as f:
+              f.write(f'\nconst warmstashBenchMarker = "{key}"\n')
+          PYEOF
+          git -C caddy config user.name "WarmStash Bench"
+          git -C caddy config user.email "bench@warmstash.com"
+          git -C caddy add caddyconfig/caddyfile/lexer.go
+          git -C caddy commit -m "bench: incremental edit ${CACHE_KEY}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Setup Go mod cache
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: stock-go-${{ inputs.cache_key }}
+          restore-keys: |
+            stock-go-${{ inputs.restore_prefix }}
+
+      - name: Build and test Caddy
+        working-directory: caddy
+        run: |
+          go build -o /tmp/caddy-bench ./cmd/caddy
+          go test -short ./caddyconfig/... ./modules/caddyhttp/... ./modules/caddytls/... ./modules/logging/...
+          du -sh "${GOMODCACHE:-$HOME/go/pkg/mod}" "${GOCACHE:-$HOME/.cache/go-build}"
+
+  baseline-tuned:
+    name: Baseline Tuned (actions/cache go/pkg/mod + go-build)
+    if: ${{ inputs.run_baseline_tuned }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: "-tags=nobadger,nomysql,nopgx"
+      GOMODCACHE: /home/runner/go/pkg/mod
+      GOCACHE: /home/runner/.cache/go-build
+    steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+          upload-report: true
+
+      - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
+        run: |
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/cache."
+          exit 1
+
+      - name: Checkout caddyserver/caddy
+        uses: actions/checkout@v4
+        with:
+          repository: caddyserver/caddy
+          ref: ${{ inputs.caddy_sha }}
+          path: caddy
+          fetch-depth: 1
+
+      - name: Apply incremental edit
+        if: inputs.phase == 'warm-incremental'
+        env:
+          CACHE_KEY: ${{ inputs.cache_key }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          key = os.environ["CACHE_KEY"]
+          p = "caddy/caddyconfig/caddyfile/lexer.go"
+          with open(p, "a", encoding="utf-8") as f:
+              f.write(f'\nconst warmstashBenchMarker = "{key}"\n')
+          PYEOF
+          git -C caddy config user.name "WarmStash Bench"
+          git -C caddy config user.email "bench@warmstash.com"
+          git -C caddy add caddyconfig/caddyfile/lexer.go
+          git -C caddy commit -m "bench: incremental edit ${CACHE_KEY}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Setup Go mod + build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: tuned-go-${{ inputs.cache_key }}
+          restore-keys: |
+            tuned-go-${{ inputs.restore_prefix }}
+
+      - name: Build and test Caddy
+        working-directory: caddy
+        run: |
+          go build -o /tmp/caddy-bench ./cmd/caddy
+          go test -short ./caddyconfig/... ./modules/caddyhttp/... ./modules/caddytls/... ./modules/logging/...
+          du -sh "${GOMODCACHE:-$HOME/go/pkg/mod}" "${GOCACHE:-$HOME/.cache/go-build}"
+
+  warmstash:
+    name: WarmStash (warmstash/cache@v1)
+    if: ${{ inputs.run_warmstash }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: "-tags=nobadger,nomysql,nopgx"
+    steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+          upload-report: true
+
+      - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
+        run: |
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/cache."
+          exit 1
+
+      - name: Checkout caddyserver/caddy
+        uses: actions/checkout@v4
+        with:
+          repository: caddyserver/caddy
+          ref: ${{ inputs.caddy_sha }}
+          path: caddy
+          fetch-depth: 1
+
+      - name: Apply incremental edit
+        if: inputs.phase == 'warm-incremental'
+        env:
+          CACHE_KEY: ${{ inputs.cache_key }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          key = os.environ["CACHE_KEY"]
+          p = "caddy/caddyconfig/caddyfile/lexer.go"
+          with open(p, "a", encoding="utf-8") as f:
+              f.write(f'\nconst warmstashBenchMarker = "{key}"\n')
+          PYEOF
+          git -C caddy config user.name "WarmStash Bench"
+          git -C caddy config user.email "bench@warmstash.com"
+          git -C caddy add caddyconfig/caddyfile/lexer.go
+          git -C caddy commit -m "bench: incremental edit ${CACHE_KEY}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: WarmStash Cache
+        id: warmstash-cache
+        uses: warmstash/cache@v1
+        with:
+          server-url: ${{ inputs.server_url }}
+          cache: go
+          working-directory: caddy
+          export-envs: true
+          key: ${{ inputs.cache_key }}
+          restore-keys: ${{ inputs.restore_prefix }}
+          normalize-git-mtimes: ${{ inputs.warmstash_mtime_mode }}
+
+      - name: Record cache telemetry
+        run: |
+          xray annotate \
+            "cache_hit=${{ steps.warmstash-cache.outputs.cache-hit }}" \
+            "exact_match=${{ steps.warmstash-cache.outputs.exact-match }}" \
+            "restored_key=${{ steps.warmstash-cache.outputs.restored-key }}" || true
+          echo "warmstash cache-hit=${{ steps.warmstash-cache.outputs.cache-hit }} exact-match=${{ steps.warmstash-cache.outputs.exact-match }} restored-key=${{ steps.warmstash-cache.outputs.restored-key }}"
+
+      - name: Build and test Caddy
+        working-directory: caddy
+        run: |
+          go build -o /tmp/caddy-bench ./cmd/caddy
+          go test -short ./caddyconfig/... ./modules/caddyhttp/... ./modules/caddytls/... ./modules/logging/...
+          du -sh "${GOMODCACHE:-$HOME/go/pkg/mod}" "${GOCACHE:-$HOME/.cache/go-build}"

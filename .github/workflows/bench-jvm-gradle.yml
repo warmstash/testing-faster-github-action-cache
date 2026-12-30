@@ -1,0 +1,327 @@
+name: Benchmark mockito/mockito (Gradle / JVM Linux x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Benchmark phase"
+        required: true
+        type: choice
+        options:
+          - cold
+          - warm-clean
+          - warm-incremental
+      cache_key:
+        description: "Primary cache key"
+        required: true
+        type: string
+        default: "bench-gradle-mockito-v1-seed"
+      restore_prefix:
+        description: "Restore key prefix"
+        required: true
+        type: string
+        default: "bench-gradle-mockito-v1-"
+      server_url:
+        description: "Optional WarmStash server URL override (defaults to warmstash/cache@v1 built-in default)"
+        required: false
+        type: string
+        default: ""
+      mockito_sha:
+        description: "Pinned mockito/mockito commit SHA"
+        required: false
+        type: string
+        default: "660f57630fd3e2e8c11115e97832bf6d4cd1f7ba"
+      warmstash_mtime_mode:
+        description: "WarmStash Git mtime normalization mode"
+        required: false
+        type: choice
+        default: "off"
+        options:
+          - "off"
+          - clean-dirs
+          - files
+      target_cpu:
+        description: "Optional CPU Model name substring pin for apples-to-apples runs (e.g. 'Xeon(R) 6975P-C'); non-matching runners fail fast before checkout/cache"
+        required: false
+        type: string
+        default: ""
+      run_baseline_stock:
+        description: "Run Baseline Stock (actions/cache wrapper + modules-2)"
+        required: false
+        type: boolean
+        default: true
+      run_baseline_tuned:
+        description: "Run Baseline Tuned (actions/cache full ~/.gradle/caches + wrapper)"
+        required: false
+        type: boolean
+        default: true
+      run_warmstash:
+        description: "Run WarmStash (warmstash/cache@v1)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+jobs:
+  baseline-stock:
+    name: Baseline Stock (wrapper + modules-2)
+    if: ${{ inputs.run_baseline_stock }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GRADLE_USER_HOME: /home/runner/.gradle
+    steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+          upload-report: true
+
+      - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
+        run: |
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/cache."
+          exit 1
+
+      - name: Checkout mockito/mockito
+        uses: actions/checkout@v4
+        with:
+          repository: mockito/mockito
+          ref: ${{ inputs.mockito_sha }}
+          path: mockito
+          fetch-depth: 1
+
+      - name: Apply incremental edit
+        if: inputs.phase == 'warm-incremental'
+        env:
+          CACHE_KEY: ${{ inputs.cache_key }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          key = os.environ["CACHE_KEY"]
+          p = "mockito/mockito-core/src/test/java/org/mockito/DescriptionTest.java"
+          src = open(p, encoding="utf-8").read()
+          idx = src.rfind("}")
+          assert idx != -1, f"missing closing brace in {p}"
+          patched = (
+              src[:idx]
+              + f'\n    @org.junit.Test\n    public void warmstashBenchMarker() {{\n        org.junit.Assert.assertNotNull("{key}");\n    }}\n}}\n'
+          )
+          open(p, "w", encoding="utf-8").write(patched)
+          PYEOF
+          git -C mockito config user.name "WarmStash Bench"
+          git -C mockito config user.email "bench@warmstash.com"
+          git -C mockito add mockito-core/src/test/java/org/mockito/DescriptionTest.java
+          git -C mockito commit -m "bench: incremental edit ${CACHE_KEY}"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle wrapper + modules-2 cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/wrapper
+            ~/.gradle/caches/modules-2
+          key: stock-gradle-${{ inputs.cache_key }}
+          restore-keys: |
+            stock-gradle-${{ inputs.restore_prefix }}
+
+      - name: Run Gradle tests
+        working-directory: mockito
+        run: |
+          ./gradlew --no-daemon -Dorg.gradle.caching=true \
+            :mockito-core:test \
+            :mockito-extensions:mockito-junit-jupiter:test \
+            :mockito-extensions:mockito-subclass:test
+          du -sh "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" "${GRADLE_USER_HOME:-$HOME/.gradle}/wrapper"
+
+      - name: Clean volatile Gradle lock files
+        run: |
+          find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" -type f \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
+
+  baseline-tuned:
+    name: Baseline Tuned (full caches + wrapper)
+    if: ${{ inputs.run_baseline_tuned }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GRADLE_USER_HOME: /home/runner/.gradle
+    steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+          upload-report: true
+
+      - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
+        run: |
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/cache."
+          exit 1
+
+      - name: Checkout mockito/mockito
+        uses: actions/checkout@v4
+        with:
+          repository: mockito/mockito
+          ref: ${{ inputs.mockito_sha }}
+          path: mockito
+          fetch-depth: 1
+
+      - name: Apply incremental edit
+        if: inputs.phase == 'warm-incremental'
+        env:
+          CACHE_KEY: ${{ inputs.cache_key }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          key = os.environ["CACHE_KEY"]
+          p = "mockito/mockito-core/src/test/java/org/mockito/DescriptionTest.java"
+          src = open(p, encoding="utf-8").read()
+          idx = src.rfind("}")
+          assert idx != -1, f"missing closing brace in {p}"
+          patched = (
+              src[:idx]
+              + f'\n    @org.junit.Test\n    public void warmstashBenchMarker() {{\n        org.junit.Assert.assertNotNull("{key}");\n    }}\n}}\n'
+          )
+          open(p, "w", encoding="utf-8").write(patched)
+          PYEOF
+          git -C mockito config user.name "WarmStash Bench"
+          git -C mockito config user.email "bench@warmstash.com"
+          git -C mockito add mockito-core/src/test/java/org/mockito/DescriptionTest.java
+          git -C mockito commit -m "bench: incremental edit ${CACHE_KEY}"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup full Gradle caches + wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: tuned-gradle-${{ inputs.cache_key }}
+          restore-keys: |
+            tuned-gradle-${{ inputs.restore_prefix }}
+
+      - name: Run Gradle tests
+        working-directory: mockito
+        run: |
+          ./gradlew --no-daemon -Dorg.gradle.caching=true \
+            :mockito-core:test \
+            :mockito-extensions:mockito-junit-jupiter:test \
+            :mockito-extensions:mockito-subclass:test
+          du -sh "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" "${GRADLE_USER_HOME:-$HOME/.gradle}/wrapper"
+
+      - name: Clean volatile Gradle lock files
+        run: |
+          find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" -type f \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
+
+  warmstash:
+    name: WarmStash (warmstash/cache@v1)
+    if: ${{ inputs.run_warmstash }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+          upload-report: true
+
+      - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
+        run: |
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/cache."
+          exit 1
+
+      - name: Checkout mockito/mockito
+        uses: actions/checkout@v4
+        with:
+          repository: mockito/mockito
+          ref: ${{ inputs.mockito_sha }}
+          path: mockito
+          fetch-depth: 1
+
+      - name: Apply incremental edit
+        if: inputs.phase == 'warm-incremental'
+        env:
+          CACHE_KEY: ${{ inputs.cache_key }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          key = os.environ["CACHE_KEY"]
+          p = "mockito/mockito-core/src/test/java/org/mockito/DescriptionTest.java"
+          src = open(p, encoding="utf-8").read()
+          idx = src.rfind("}")
+          assert idx != -1, f"missing closing brace in {p}"
+          patched = (
+              src[:idx]
+              + f'\n    @org.junit.Test\n    public void warmstashBenchMarker() {{\n        org.junit.Assert.assertNotNull("{key}");\n    }}\n}}\n'
+          )
+          open(p, "w", encoding="utf-8").write(patched)
+          PYEOF
+          git -C mockito config user.name "WarmStash Bench"
+          git -C mockito config user.email "bench@warmstash.com"
+          git -C mockito add mockito-core/src/test/java/org/mockito/DescriptionTest.java
+          git -C mockito commit -m "bench: incremental edit ${CACHE_KEY}"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: WarmStash Cache
+        id: warmstash-cache
+        uses: warmstash/cache@v1
+        with:
+          server-url: ${{ inputs.server_url }}
+          cache: gradle
+          working-directory: mockito
+          export-envs: true
+          key: ${{ inputs.cache_key }}
+          restore-keys: ${{ inputs.restore_prefix }}
+          normalize-git-mtimes: ${{ inputs.warmstash_mtime_mode }}
+
+      - name: Record cache telemetry
+        run: |
+          xray annotate \
+            "cache_hit=${{ steps.warmstash-cache.outputs.cache-hit }}" \
+            "exact_match=${{ steps.warmstash-cache.outputs.exact-match }}" \
+            "restored_key=${{ steps.warmstash-cache.outputs.restored-key }}" || true
+          echo "warmstash cache-hit=${{ steps.warmstash-cache.outputs.cache-hit }} exact-match=${{ steps.warmstash-cache.outputs.exact-match }} restored-key=${{ steps.warmstash-cache.outputs.restored-key }}"
+
+      - name: Run Gradle tests
+        working-directory: mockito
+        run: |
+          ./gradlew --no-daemon -Dorg.gradle.caching=true \
+            :mockito-core:test \
+            :mockito-extensions:mockito-junit-jupiter:test \
+            :mockito-extensions:mockito-subclass:test
+          du -sh "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" "${GRADLE_USER_HOME:-$HOME/.gradle}/wrapper"
