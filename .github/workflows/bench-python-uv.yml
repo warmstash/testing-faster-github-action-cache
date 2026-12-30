@@ -1,0 +1,351 @@
+name: Benchmark prowler-cloud/prowler (Python / uv + botocore Linux x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Benchmark phase"
+        required: true
+        type: choice
+        options:
+          - cold
+          - warm-clean
+          - warm-incremental
+      cache_key:
+        description: "Primary cache key"
+        required: true
+        type: string
+        default: "bench-py-prowler-v1-seed"
+      restore_prefix:
+        description: "Restore key prefix"
+        required: true
+        type: string
+        default: "bench-py-prowler-v1-"
+      server_url:
+        description: "Optional WarmStash server URL override (defaults to warmstash/cache@v1 built-in default)"
+        required: false
+        type: string
+        default: ""
+      prowler_sha:
+        description: "Pinned prowler-cloud/prowler commit SHA"
+        required: false
+        type: string
+        default: "1daeee7ca394f39ab5075271259930e90bb01fe1"
+      warmstash_mtime_mode:
+        description: "WarmStash Git mtime normalization mode"
+        required: false
+        type: choice
+        default: "off"
+        options:
+          - "off"
+          - clean-dirs
+          - files
+      target_cpu:
+        description: "Optional CPU Model name substring pin for apples-to-apples runs (e.g. 'Xeon(R) 6975P-C'); non-matching runners fail fast before checkout/cache"
+        required: false
+        type: string
+        default: ""
+      run_baseline_stock:
+        description: "Run Baseline Stock (uv cache only)"
+        required: false
+        type: boolean
+        default: true
+      run_baseline_tuned:
+        description: "Run Baseline Tuned (actions/cache uv + .venv)"
+        required: false
+        type: boolean
+        default: true
+      run_warmstash:
+        description: "Run WarmStash (warmstash/cache@v1)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+jobs:
+  baseline-stock:
+    name: Baseline Stock (uv cache only)
+    if: ${{ inputs.run_baseline_stock }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      UV_CACHE_DIR: /home/runner/.cache/uv
+    steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+          upload-report: true
+
+      - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
+        run: |
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/cache."
+          exit 1
+
+      - name: Checkout prowler-cloud/prowler
+        uses: actions/checkout@v4
+        with:
+          repository: prowler-cloud/prowler
+          ref: ${{ inputs.prowler_sha }}
+          path: prowler
+          fetch-depth: 1
+
+      - name: Apply incremental edit
+        if: inputs.phase == 'warm-incremental'
+        env:
+          CACHE_KEY: ${{ inputs.cache_key }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          key = os.environ["CACHE_KEY"]
+          p = "prowler/tests/config/config_test.py"
+          with open(p, "a", encoding="utf-8") as f:
+              f.write(f'\n\ndef test_warmstash_bench_marker():\n    assert {key!r}\n')
+          PYEOF
+          git -C prowler config user.name "WarmStash Bench"
+          git -C prowler config user.email "bench@warmstash.com"
+          git -C prowler add tests/config/config_test.py
+          git -C prowler commit -m "bench: incremental edit ${CACHE_KEY}"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.14"
+          enable-cache: false
+
+      - name: Setup uv cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: stock-py-${{ inputs.cache_key }}
+          restore-keys: |
+            stock-py-${{ inputs.restore_prefix }}
+
+      - name: Install dependencies
+        working-directory: prowler
+        env:
+          PHASE: ${{ inputs.phase }}
+        run: |
+          uv sync --frozen --no-install-project
+          if [ "$PHASE" = "warm-incremental" ]; then
+            uv pip install --python .venv/bin/python six==1.17.0
+          fi
+          find "${UV_CACHE_DIR:-$HOME/.cache/uv}" .venv -name 'cacert.pem' | head -n 5
+
+      - name: Run offline pytest suite
+        working-directory: prowler
+        run: |
+          PYTHONPATH=. uv run --no-sync pytest -q \
+            tests/config \
+            tests/lib/banner_test.py \
+            tests/providers/aws/services/s3/s3_bucket_acl_prohibited \
+            tests/providers/aws/services/s3/s3_bucket_default_encryption \
+            tests/providers/aws/services/s3/s3_bucket_kms_encryption
+
+  baseline-tuned:
+    name: Baseline Tuned (actions/cache uv + .venv)
+    if: ${{ inputs.run_baseline_tuned }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      UV_CACHE_DIR: /home/runner/.cache/uv
+      UV_LINK_MODE: copy
+    steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+          upload-report: true
+
+      - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
+        run: |
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/cache."
+          exit 1
+
+      - name: Checkout prowler-cloud/prowler
+        uses: actions/checkout@v4
+        with:
+          repository: prowler-cloud/prowler
+          ref: ${{ inputs.prowler_sha }}
+          path: prowler
+          fetch-depth: 1
+
+      - name: Apply incremental edit
+        if: inputs.phase == 'warm-incremental'
+        env:
+          CACHE_KEY: ${{ inputs.cache_key }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          key = os.environ["CACHE_KEY"]
+          p = "prowler/tests/config/config_test.py"
+          with open(p, "a", encoding="utf-8") as f:
+              f.write(f'\n\ndef test_warmstash_bench_marker():\n    assert {key!r}\n')
+          PYEOF
+          git -C prowler config user.name "WarmStash Bench"
+          git -C prowler config user.email "bench@warmstash.com"
+          git -C prowler add tests/config/config_test.py
+          git -C prowler commit -m "bench: incremental edit ${CACHE_KEY}"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.14"
+          enable-cache: false
+
+      - name: Setup uv + .venv cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/uv
+            prowler/.venv
+          key: tuned-py-${{ inputs.cache_key }}
+          restore-keys: |
+            tuned-py-${{ inputs.restore_prefix }}
+
+      - name: Install dependencies
+        working-directory: prowler
+        env:
+          PHASE: ${{ inputs.phase }}
+        run: |
+          uv sync --frozen --no-install-project
+          if [ "$PHASE" = "warm-incremental" ]; then
+            uv pip install --python .venv/bin/python six==1.17.0
+          fi
+          find "${UV_CACHE_DIR:-$HOME/.cache/uv}" .venv -name 'cacert.pem' | head -n 5
+
+      - name: Run offline pytest suite
+        working-directory: prowler
+        run: |
+          PYTHONPATH=. uv run --no-sync pytest -q \
+            tests/config \
+            tests/lib/banner_test.py \
+            tests/providers/aws/services/s3/s3_bucket_acl_prohibited \
+            tests/providers/aws/services/s3/s3_bucket_default_encryption \
+            tests/providers/aws/services/s3/s3_bucket_kms_encryption
+
+  warmstash:
+    name: WarmStash (warmstash/cache@v1)
+    if: ${{ inputs.run_warmstash }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: WarmStash X-Ray
+        id: xray
+        uses: warmstash/xray@v1
+        with:
+          artifact-name: xray-${{ github.job }}
+          artifact-retention-days: 14
+          upload-report: true
+
+      - name: CPU SKU Gate
+        if: inputs.target_cpu != '' && !contains(steps.xray.outputs.cpu-model, inputs.target_cpu)
+        env:
+          TARGET_CPU: ${{ inputs.target_cpu }}
+          GOT_CPU: ${{ steps.xray.outputs.cpu-model }}
+        run: |
+          echo "::notice::CPU SKU mismatch: got '${GOT_CPU:-unknown}', expected substring '${TARGET_CPU}' — exiting before checkout/cache."
+          exit 1
+
+      - name: Checkout prowler-cloud/prowler
+        uses: actions/checkout@v4
+        with:
+          repository: prowler-cloud/prowler
+          ref: ${{ inputs.prowler_sha }}
+          path: prowler
+          fetch-depth: 1
+
+      - name: Apply incremental edit
+        if: inputs.phase == 'warm-incremental'
+        env:
+          CACHE_KEY: ${{ inputs.cache_key }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          key = os.environ["CACHE_KEY"]
+          p = "prowler/tests/config/config_test.py"
+          with open(p, "a", encoding="utf-8") as f:
+              f.write(f'\n\ndef test_warmstash_bench_marker():\n    assert {key!r}\n')
+          PYEOF
+          git -C prowler config user.name "WarmStash Bench"
+          git -C prowler config user.email "bench@warmstash.com"
+          git -C prowler add tests/config/config_test.py
+          git -C prowler commit -m "bench: incremental edit ${CACHE_KEY}"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.14"
+          enable-cache: false
+
+      - name: WarmStash Cache
+        id: warmstash-cache
+        uses: warmstash/cache@v1
+        with:
+          server-url: ${{ inputs.server_url }}
+          cache: uv
+          working-directory: prowler
+          export-envs: true
+          key: ${{ inputs.cache_key }}
+          restore-keys: ${{ inputs.restore_prefix }}
+          normalize-git-mtimes: ${{ inputs.warmstash_mtime_mode }}
+
+      - name: Record cache telemetry
+        run: |
+          xray annotate \
+            "cache_hit=${{ steps.warmstash-cache.outputs.cache-hit }}" \
+            "exact_match=${{ steps.warmstash-cache.outputs.exact-match }}" \
+            "restored_key=${{ steps.warmstash-cache.outputs.restored-key }}" || true
+          echo "warmstash cache-hit=${{ steps.warmstash-cache.outputs.cache-hit }} exact-match=${{ steps.warmstash-cache.outputs.exact-match }} restored-key=${{ steps.warmstash-cache.outputs.restored-key }}"
+
+      - name: Install dependencies
+        working-directory: prowler
+        env:
+          PHASE: ${{ inputs.phase }}
+        run: |
+          uv sync --frozen --no-install-project
+          if [ "$PHASE" = "warm-incremental" ]; then
+            uv pip install --python .venv/bin/python six==1.17.0
+          fi
+          find "${UV_CACHE_DIR:-$HOME/.cache/uv}" .venv -name 'cacert.pem' | head -n 5
+
+      - name: Run offline pytest suite
+        working-directory: prowler
+        run: |
+          PYTHONPATH=. uv run --no-sync pytest -q \
+            tests/config \
+            tests/lib/banner_test.py \
+            tests/providers/aws/services/s3/s3_bucket_acl_prohibited \
+            tests/providers/aws/services/s3/s3_bucket_default_encryption \
+            tests/providers/aws/services/s3/s3_bucket_kms_encryption
