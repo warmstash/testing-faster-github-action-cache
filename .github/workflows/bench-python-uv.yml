@@ -128,6 +128,11 @@ jobs:
           version: "0.11.14"
           enable-cache: false
 
+      - name: Pin UV_CACHE_DIR
+        run: |
+          mkdir -p /home/runner/.cache/uv
+          echo "UV_CACHE_DIR=/home/runner/.cache/uv" >> "$GITHUB_ENV"
+
       - name: Setup uv cache
         uses: actions/cache@v4
         with:
@@ -145,6 +150,7 @@ jobs:
           if [ "$PHASE" = "warm-incremental" ]; then
             uv pip install --python .venv/bin/python six==1.17.0
           fi
+          du -sh "${UV_CACHE_DIR:-$HOME/.cache/uv}" .venv
           find "${UV_CACHE_DIR:-$HOME/.cache/uv}" .venv -name 'cacert.pem' | head -n 5
 
       - name: Run offline pytest suite
@@ -219,6 +225,11 @@ jobs:
           version: "0.11.14"
           enable-cache: false
 
+      - name: Pin UV_CACHE_DIR
+        run: |
+          mkdir -p /home/runner/.cache/uv
+          echo "UV_CACHE_DIR=/home/runner/.cache/uv" >> "$GITHUB_ENV"
+
       - name: Setup uv + .venv cache
         uses: actions/cache@v4
         with:
@@ -238,6 +249,7 @@ jobs:
           if [ "$PHASE" = "warm-incremental" ]; then
             uv pip install --python .venv/bin/python six==1.17.0
           fi
+          du -sh "${UV_CACHE_DIR:-$HOME/.cache/uv}" .venv
           find "${UV_CACHE_DIR:-$HOME/.cache/uv}" .venv -name 'cacert.pem' | head -n 5
 
       - name: Run offline pytest suite
@@ -338,6 +350,7 @@ jobs:
           if [ "$PHASE" = "warm-incremental" ]; then
             uv pip install --python .venv/bin/python six==1.17.0
           fi
+          du -sh "${UV_CACHE_DIR:-$HOME/.cache/uv}" .venv
           find "${UV_CACHE_DIR:-$HOME/.cache/uv}" .venv -name 'cacert.pem' | head -n 5
 
       - name: Run offline pytest suite
