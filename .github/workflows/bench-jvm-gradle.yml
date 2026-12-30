@@ -142,7 +142,7 @@ jobs:
       - name: Run Gradle tests
         working-directory: mockito
         run: |
-          ./gradlew --no-daemon -Dorg.gradle.caching=true \
+          env -u CI ./gradlew --no-daemon -Dorg.gradle.caching=true \
             :mockito-core:test \
             :mockito-extensions:mockito-junit-jupiter:test \
             :mockito-extensions:mockito-subclass:test
@@ -227,7 +227,7 @@ jobs:
       - name: Run Gradle tests
         working-directory: mockito
         run: |
-          ./gradlew --no-daemon -Dorg.gradle.caching=true \
+          env -u CI ./gradlew --no-daemon -Dorg.gradle.caching=true \
             :mockito-core:test \
             :mockito-extensions:mockito-junit-jupiter:test \
             :mockito-extensions:mockito-subclass:test
@@ -320,7 +320,7 @@ jobs:
       - name: Run Gradle tests
         working-directory: mockito
         run: |
-          ./gradlew --no-daemon -Dorg.gradle.caching=true \
+          env -u CI ./gradlew --no-daemon -Dorg.gradle.caching=true \
             :mockito-core:test \
             :mockito-extensions:mockito-junit-jupiter:test \
             :mockito-extensions:mockito-subclass:test
