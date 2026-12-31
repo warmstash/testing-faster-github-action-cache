@@ -26,6 +26,11 @@ on:
         required: false
         type: string
         default: ""
+      warmstashd_version:
+        description: "Optional warmstashd version pin (defaults to 'latest')"
+        required: false
+        type: string
+        default: "latest"
       mockito_sha:
         description: "Pinned mockito/mockito commit SHA"
         required: false
@@ -302,6 +307,7 @@ jobs:
         uses: warmstash/cache@v1
         with:
           server-url: ${{ inputs.server_url }}
+          warmstashd-version: ${{ inputs.warmstashd_version }}
           cache: gradle
           working-directory: mockito
           export-envs: true

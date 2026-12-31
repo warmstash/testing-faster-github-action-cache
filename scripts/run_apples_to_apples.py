@@ -81,6 +81,7 @@ def dispatch_arms(
     cache_key: str,
     restore_prefix: str,
     target_cpu: str,
+    extra_inputs: list[str] | None = None,
 ) -> int:
     before_ids = list_workflow_run_ids(repo, workflow)
     cmd = [
@@ -98,6 +99,8 @@ def dispatch_arms(
         "-f",
         f"target_cpu={target_cpu}",
     ]
+    for kv in extra_inputs or []:
+        cmd.extend(["-f", kv])
     arm_set = set(arms)
     for role, flag in ROLE_FLAGS.items():
         cmd.extend(["-f", f"{flag}={'true' if role in arm_set else 'false'}"])
@@ -229,6 +232,7 @@ def run_phase(
     max_attempts: int,
     arms: list[str] | None = None,
     adopted_runs: list[int] | None = None,
+    extra_inputs: list[str] | None = None,
 ) -> dict[str, dict]:
     active_arms = list(arms) if arms else list(ROLES)
     wf_phase = "warm-clean" if phase == "warm-repeat" else phase
@@ -264,7 +268,7 @@ def run_phase(
                         f"[{workflow}] Phase {phase} exceeded max_attempts={max_attempts} for arm '{r}'"
                     )
             run_id = dispatch_arms(
-                repo, workflow, needed, wf_phase, cache_key, prefix, target_cpu
+                repo, workflow, needed, wf_phase, cache_key, prefix, target_cpu, extra_inputs
             )
             print(
                 f"[{workflow}] Dispatched {phase} run {run_id} for {needed} (attempts={ {r: attempts[r] for r in needed} })",
@@ -369,6 +373,12 @@ def main() -> int:
         default=[],
         help="Optional phase=id1,id2,... list of in-flight/completed runs to adopt",
     )
+    parser.add_argument(
+        "--extra-input",
+        action="append",
+        default=[],
+        help="Optional KEY=VALUE workflow input forwarded via -f KEY=VALUE",
+    )
     parser.add_argument("--title", default="", help="Optional compare_runs.py report title")
     parser.add_argument("--out", default="", help="Optional markdown report path")
     parser.add_argument("--manifest", default="", help="Optional JSON manifest output path")
@@ -400,6 +410,7 @@ def main() -> int:
             args.max_attempts,
             active_arms,
             adopt_map.get(phase),
+            args.extra_input,
         )
         manifest["phases"][phase] = matched
         save_manifest(args.manifest, manifest)

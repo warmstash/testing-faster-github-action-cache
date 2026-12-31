@@ -26,6 +26,11 @@ on:
         required: false
         type: string
         default: ""
+      warmstashd_version:
+        description: "Optional warmstashd version pin (defaults to 'latest')"
+        required: false
+        type: string
+        default: "latest"
       shadcn_sha:
         description: "Pinned shadcn-ui/ui commit SHA"
         required: false
@@ -197,7 +202,9 @@ jobs:
       - name: Build Next.js app (v4)
         if: ${{ inputs.run_next_build }}
         working-directory: ui
-        run: pnpm --filter=v4 exec next build
+        run: |
+          pnpm --filter=v4 exec next build
+          du -sh .turbo apps/v4/.next/cache apps/v4/.next/cache/* apps/v4/.source apps/v4/.cache/eslint 2>/dev/null || true
 
   baseline-tuned:
     name: Baseline Tuned (actions/cache + mtime)
@@ -359,7 +366,9 @@ jobs:
       - name: Build Next.js app (v4)
         if: ${{ inputs.run_next_build }}
         working-directory: ui
-        run: pnpm --filter=v4 exec next build
+        run: |
+          pnpm --filter=v4 exec next build
+          du -sh .turbo apps/v4/.next/cache apps/v4/.next/cache/* apps/v4/.source apps/v4/.cache/eslint 2>/dev/null || true
 
   warmstash:
     name: WarmStash (warmstash/cache@v1)
@@ -438,6 +447,7 @@ jobs:
         uses: warmstash/cache@v1
         with:
           server-url: ${{ inputs.server_url }}
+          warmstashd-version: ${{ inputs.warmstashd_version }}
           key: ${{ inputs.cache_key }}
           restore-keys: ${{ inputs.restore_prefix }}
           normalize-git-mtimes: ${{ inputs.warmstash_mtime_mode }}
@@ -497,4 +507,6 @@ jobs:
       - name: Build Next.js app (v4)
         if: ${{ inputs.run_next_build }}
         working-directory: ui
-        run: pnpm --filter=v4 exec next build
+        run: |
+          pnpm --filter=v4 exec next build
+          du -sh .turbo apps/v4/.next/cache apps/v4/.next/cache/* apps/v4/.source apps/v4/.cache/eslint 2>/dev/null || true

@@ -26,6 +26,11 @@ on:
         required: false
         type: string
         default: ""
+      warmstashd_version:
+        description: "Optional warmstashd version pin (defaults to 'latest')"
+        required: false
+        type: string
+        default: "latest"
       prometheus_sha:
         description: "Pinned prometheus/prometheus commit SHA"
         required: false
@@ -274,6 +279,7 @@ jobs:
         uses: warmstash/cache@v1
         with:
           server-url: ${{ inputs.server_url }}
+          warmstashd-version: ${{ inputs.warmstashd_version }}
           cache: go
           working-directory: prometheus
           export-envs: true
