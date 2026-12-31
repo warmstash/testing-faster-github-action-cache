@@ -13,11 +13,16 @@ on:
         required: false
         type: boolean
         default: false
+      verify_only_run_id:
+        description: "Optional existing canary-qualify run ID to re-verify logs only (skips benchmarks; never promotes)"
+        required: false
+        type: string
+        default: ""
 
 permissions: {}
 
 concurrency:
-  group: canary-qualify-${{ inputs.warmstashd_version || 'active' }}
+  group: canary-qualify-${{ inputs.verify_only_run_id || inputs.warmstashd_version || 'active' }}
   cancel-in-progress: false
 
 jobs:
@@ -30,11 +35,13 @@ jobs:
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       run_prefix: ${{ steps.resolve.outputs.run_prefix }}
+      target_run_id: ${{ steps.resolve.outputs.target_run_id }}
     steps:
       - name: Resolve and validate release tag
         id: resolve
         env:
           INPUT_VERSION: ${{ inputs.warmstashd_version }}
+          INPUT_VERIFY_RUN_ID: ${{ inputs.verify_only_run_id }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -47,18 +54,28 @@ jobs:
             echo "::error::Invalid warmstashd version '${VERSION}'. Expected vMAJOR.MINOR.PATCH (with optional -prerelease suffix)."
             exit 1
           fi
+          TARGET_RUN_ID="${RUN_ID}"
+          if [ -n "${INPUT_VERIFY_RUN_ID}" ]; then
+            if [[ ! "${INPUT_VERIFY_RUN_ID}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Invalid verify_only_run_id '${INPUT_VERIFY_RUN_ID}'. Expected numeric workflow run ID."
+              exit 1
+            fi
+            TARGET_RUN_ID="${INPUT_VERIFY_RUN_ID}"
+          fi
           curl -sSf "https://releases.warmstash.com/${VERSION}/release.json" >/dev/null
           VER_SLUG="${VERSION//./-}"
-          RUN_PREFIX="cq-${VER_SLUG}-${RUN_ID}"
+          RUN_PREFIX="cq-${VER_SLUG}-${TARGET_RUN_ID}"
           {
             echo "version=${VERSION}"
             echo "run_prefix=${RUN_PREFIX}"
+            echo "target_run_id=${TARGET_RUN_ID}"
           } >> "${GITHUB_OUTPUT}"
-          echo "Resolved candidate version=${VERSION} run_prefix=${RUN_PREFIX}"
+          echo "Resolved candidate version=${VERSION} run_prefix=${RUN_PREFIX} target_run_id=${TARGET_RUN_ID}"
 
   # Wave 1: 4 heavier ecosystems run concurrently right after resolve.
   tauri-cold:
     name: tauri-cold
+    if: inputs.verify_only_run_id == ''
     needs: resolve
     permissions:
       contents: read
@@ -79,6 +96,7 @@ jobs:
 
   tauri-warm-clean:
     name: tauri-warm-clean
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, tauri-cold]
     permissions:
       contents: read
@@ -99,6 +117,7 @@ jobs:
 
   tauri-warm-incremental:
     name: tauri-warm-incremental
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, tauri-warm-clean]
     permissions:
       contents: read
@@ -119,6 +138,7 @@ jobs:
 
   shadcn-cold:
     name: shadcn-cold
+    if: inputs.verify_only_run_id == ''
     needs: resolve
     permissions:
       contents: read
@@ -139,6 +159,7 @@ jobs:
 
   shadcn-warm-clean:
     name: shadcn-warm-clean
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, shadcn-cold]
     permissions:
       contents: read
@@ -159,6 +180,7 @@ jobs:
 
   shadcn-warm-incremental:
     name: shadcn-warm-incremental
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, shadcn-warm-clean]
     permissions:
       contents: read
@@ -179,6 +201,7 @@ jobs:
 
   llama-cold:
     name: llama-cold
+    if: inputs.verify_only_run_id == ''
     needs: resolve
     permissions:
       contents: read
@@ -199,6 +222,7 @@ jobs:
 
   llama-warm-clean:
     name: llama-warm-clean
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, llama-cold]
     permissions:
       contents: read
@@ -219,6 +243,7 @@ jobs:
 
   llama-warm-incremental:
     name: llama-warm-incremental
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, llama-warm-clean]
     permissions:
       contents: read
@@ -239,6 +264,7 @@ jobs:
 
   prometheus-cold:
     name: prometheus-cold
+    if: inputs.verify_only_run_id == ''
     needs: resolve
     permissions:
       contents: read
@@ -259,6 +285,7 @@ jobs:
 
   prometheus-warm-clean:
     name: prometheus-warm-clean
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, prometheus-cold]
     permissions:
       contents: read
@@ -279,6 +306,7 @@ jobs:
 
   prometheus-warm-incremental:
     name: prometheus-warm-incremental
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, prometheus-warm-clean]
     permissions:
       contents: read
@@ -301,6 +329,7 @@ jobs:
   # commit concurrently against TENANT_WRITE_RATE_LIMITER while finishing inside shadcn's wall time.
   caddy-cold:
     name: caddy-cold
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, prometheus-cold]
     permissions:
       contents: read
@@ -321,6 +350,7 @@ jobs:
 
   caddy-warm-clean:
     name: caddy-warm-clean
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, caddy-cold]
     permissions:
       contents: read
@@ -341,6 +371,7 @@ jobs:
 
   caddy-warm-incremental:
     name: caddy-warm-incremental
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, caddy-warm-clean]
     permissions:
       contents: read
@@ -361,6 +392,7 @@ jobs:
 
   gradle-cold:
     name: gradle-cold
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, prometheus-cold]
     permissions:
       contents: read
@@ -381,6 +413,7 @@ jobs:
 
   gradle-warm-clean:
     name: gradle-warm-clean
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, gradle-cold]
     permissions:
       contents: read
@@ -401,6 +434,7 @@ jobs:
 
   gradle-warm-incremental:
     name: gradle-warm-incremental
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, gradle-warm-clean]
     permissions:
       contents: read
@@ -421,6 +455,7 @@ jobs:
 
   uv-cold:
     name: uv-cold
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, prometheus-cold]
     permissions:
       contents: read
@@ -441,6 +476,7 @@ jobs:
 
   uv-warm-clean:
     name: uv-warm-clean
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, uv-cold]
     permissions:
       contents: read
@@ -461,6 +497,7 @@ jobs:
 
   uv-warm-incremental:
     name: uv-warm-incremental
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, uv-warm-clean]
     permissions:
       contents: read
@@ -481,6 +518,7 @@ jobs:
 
   terraform-cold:
     name: terraform-cold
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, prometheus-cold]
     permissions:
       contents: read
@@ -501,6 +539,7 @@ jobs:
 
   terraform-warm-clean:
     name: terraform-warm-clean
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, terraform-cold]
     permissions:
       contents: read
@@ -521,6 +560,7 @@ jobs:
 
   terraform-warm-incremental:
     name: terraform-warm-incremental
+    if: inputs.verify_only_run_id == ''
     needs: [resolve, terraform-warm-clean]
     permissions:
       contents: read
@@ -541,6 +581,18 @@ jobs:
 
   verify-and-promote:
     name: Verify Logs & Promote Canary
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.resolve.result == 'success' &&
+      (
+        inputs.verify_only_run_id != '' ||
+        (
+          !contains(needs.*.result, 'failure') &&
+          !contains(needs.*.result, 'cancelled') &&
+          !contains(needs.*.result, 'skipped')
+        )
+      )
     needs:
       - resolve
       - tauri-warm-incremental
@@ -567,7 +619,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
+          RUN_ID: ${{ needs.resolve.outputs.target_run_id }}
           EXPECTED_VERSION: ${{ needs.resolve.outputs.version }}
           RUN_PREFIX: ${{ needs.resolve.outputs.run_prefix }}
         run: |
@@ -579,7 +631,7 @@ jobs:
             --run-prefix "${RUN_PREFIX}"
 
       - name: Promote candidate to canary via OIDC
-        if: inputs.promote_canary == true && github.ref == 'refs/heads/main'
+        if: inputs.verify_only_run_id == '' && inputs.promote_canary == true && github.ref == 'refs/heads/main'
         env:
           TARGET_VERSION: ${{ needs.resolve.outputs.version }}
         run: |

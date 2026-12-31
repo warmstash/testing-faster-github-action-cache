@@ -10,6 +10,8 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 
 BENCHMARKS = (
@@ -38,6 +40,73 @@ FORBIDDEN_PATTERNS = (
 CALLER_NAME_RE = re.compile(
     r"^(?P<bench>[a-z0-9-]+)-(?P<phase>cold|warm-clean|warm-incremental)\s*/\s*WarmStash\b"
 )
+NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+GITHUB_API_PREFIX = "https://api.github.com/"
+USER_AGENT = "warmstash-canary-verifier"
+
+
+def resolve_github_token() -> str:
+    token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        return token
+    try:
+        token = subprocess.check_output(["gh", "auth", "token"], text=True).strip()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(
+            "No GitHub token available in GH_TOKEN, GITHUB_TOKEN, or 'gh auth token'"
+        ) from exc
+    if not token:
+        raise RuntimeError(
+            "No GitHub token available in GH_TOKEN, GITHUB_TOKEN, or 'gh auth token'"
+        )
+    return token
+
+
+def _github_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": USER_AGENT,
+    }
+
+
+def parse_next_link(link_header: str | None) -> str | None:
+    if not link_header:
+        return None
+    m = NEXT_LINK_RE.search(link_header)
+    if not m:
+        return None
+    url = m.group(1)
+    if not url.startswith(GITHUB_API_PREFIX):
+        return None
+    return url
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
+def _format_http_error(stage: str, exc: urllib.error.HTTPError) -> str:
+    snippet = ""
+    try:
+        raw = exc.read(400)
+        if isinstance(raw, bytes):
+            snippet = raw.decode("utf-8", errors="replace")
+        elif raw:
+            snippet = str(raw)
+    except Exception:
+        snippet = ""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    snippet = " ".join(snippet.split()).replace("|", "/")
+    if snippet:
+        return f"HTTP {exc.code} from {stage}: {snippet}"
+    return f"HTTP {exc.code} from {stage}"
 
 
 def parse_duration_secs(started: str | None, completed: str | None) -> float:
@@ -113,39 +182,93 @@ def verify_job_log(
     return errors
 
 
-def fetch_run_jobs(repo: str, run_id: str) -> list[dict]:
-    raw = subprocess.check_output(
-        [
-            "gh",
-            "api",
-            "--paginate",
-            "--slurp",
-            f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
-        ],
-        text=True,
-    )
-    pages = json.loads(raw)
+def fetch_run_jobs(
+    repo: str,
+    run_id: str,
+    token: str | None = None,
+    urlopen=urllib.request.urlopen,
+) -> list[dict]:
+    auth_token = token or resolve_github_token()
+    url: str | None = f"{GITHUB_API_PREFIX}repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
     jobs: list[dict] = []
-    for page in pages:
+    while url is not None:
+        req = urllib.request.Request(url, headers=_github_headers(auth_token))
+        try:
+            with urlopen(req, timeout=30) as resp:
+                page = json.loads(resp.read().decode("utf-8", errors="replace"))
+                link_header = resp.headers.get("Link") if resp.headers else None
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(_format_http_error("github-api-jobs", exc)) from exc
         if isinstance(page, dict):
             jobs.extend(page.get("jobs") or [])
+        url = parse_next_link(link_header)
     return jobs
 
 
-def fetch_job_log(repo: str, job_id: int, retries: int = 5, sleep_secs: float = 3.0) -> str:
-    last_err: Exception | None = None
+def fetch_job_log(
+    repo: str,
+    job_id: int,
+    token: str | None = None,
+    retries: int = 5,
+    sleep_secs: float = 3.0,
+    api_opener=None,
+    blob_urlopen=urllib.request.urlopen,
+) -> str:
+    auth_token = token or resolve_github_token()
+    opener = api_opener or urllib.request.build_opener(_NoRedirect())
+    api_url = f"{GITHUB_API_PREFIX}repos/{repo}/actions/jobs/{job_id}/logs"
+    last_err = "unknown error"
+
     for attempt in range(retries):
+        location: str | None = None
+        req = urllib.request.Request(api_url, headers=_github_headers(auth_token))
         try:
-            return subprocess.check_output(
-                ["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"],
-                text=True,
-                errors="ignore",
-                stderr=subprocess.STDOUT,
-            )
-        except subprocess.CalledProcessError as exc:
-            last_err = exc
-            if attempt + 1 < retries:
+            with opener.open(req, timeout=30) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308):
+                location = exc.headers.get("Location") if exc.headers else None
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                if not location:
+                    raise RuntimeError(
+                        f"HTTP {exc.code} from github-api without Location header"
+                    ) from exc
+            elif exc.code in (401, 403):
+                raise RuntimeError(
+                    f"Failed to fetch log for job {job_id}: {_format_http_error('github-api', exc)}"
+                ) from exc
+            else:
+                last_err = _format_http_error("github-api", exc)
+                if attempt + 1 < retries and sleep_secs > 0:
+                    time.sleep(sleep_secs)
+                continue
+        except urllib.error.URLError as exc:
+            last_err = f"network error from github-api: {exc.reason}"
+            if attempt + 1 < retries and sleep_secs > 0:
                 time.sleep(sleep_secs)
+            continue
+
+        # Redirected blob download — never forward GitHub Authorization headers.
+        blob_req = urllib.request.Request(location, headers={"User-Agent": USER_AGENT})
+        try:
+            with blob_urlopen(blob_req, timeout=60) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise RuntimeError(
+                    f"Failed to fetch log for job {job_id}: {_format_http_error('log-blob', exc)}"
+                ) from exc
+            last_err = _format_http_error("log-blob", exc)
+            if attempt + 1 < retries and sleep_secs > 0:
+                time.sleep(sleep_secs)
+        except urllib.error.URLError as exc:
+            last_err = f"network error from log-blob: {exc.reason}"
+            if attempt + 1 < retries and sleep_secs > 0:
+                time.sleep(sleep_secs)
+
     raise RuntimeError(f"Failed to fetch log for job {job_id} after {retries} attempts: {last_err}")
 
 
@@ -242,12 +365,13 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    jobs = fetch_run_jobs(args.repo, args.run_id)
+    token = resolve_github_token()
+    jobs = fetch_run_jobs(args.repo, args.run_id, token=token)
     all_ok, results = verify_run(
         jobs=jobs,
         expected_version=args.expected_version,
         run_prefix=args.run_prefix,
-        log_fetcher=lambda jid: fetch_job_log(args.repo, jid),
+        log_fetcher=lambda jid: fetch_job_log(args.repo, jid, token=token),
     )
     summary = render_summary(args.expected_version, args.run_prefix, all_ok, results)
     print(summary)

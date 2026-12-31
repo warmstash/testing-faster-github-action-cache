@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import email.message
+import io
 import unittest
+import urllib.error
 
 import verify_canary_run as vcr
 
@@ -139,6 +142,143 @@ class VerifyCanaryRunTest(unittest.TestCase):
         failed = [r for r in results if r["bench"] == "gradle" and r["phase"] == "warm-clean"][0]
         self.assertEqual(failed["conclusion"], "failure")
         self.assertTrue(any("conclusion=failure" in e for e in failed["errors"]))
+
+    def test_parse_next_link_validation(self) -> None:
+        self.assertEqual(
+            vcr.parse_next_link(
+                '<https://api.github.com/repos/o/r/actions/runs/1/jobs?per_page=100&page=2>; rel="next", '
+                '<https://api.github.com/repos/o/r/actions/runs/1/jobs?per_page=100&page=3>; rel="last"'
+            ),
+            "https://api.github.com/repos/o/r/actions/runs/1/jobs?per_page=100&page=2",
+        )
+        self.assertIsNone(
+            vcr.parse_next_link(
+                '<https://api.github.com/repos/o/r/actions/runs/1/jobs?per_page=100&page=3>; rel="last"'
+            )
+        )
+        self.assertIsNone(
+            vcr.parse_next_link('<https://evil.example/repos/o/r/jobs?page=2>; rel="next"')
+        )
+        self.assertIsNone(vcr.parse_next_link(None))
+
+    def test_fetch_job_log_redirect_strips_auth_header(self) -> None:
+        seen_api_reqs = []
+        seen_blob_reqs = []
+        blob_url = "https://productionresultssa4.blob.core.windows.net/actions-results/log.txt?sig=secret"
+
+        class FakeApiOpener:
+            def open(self, req, timeout=30):  # noqa: ARG002
+                seen_api_reqs.append(req)
+                headers = email.message.Message()
+                headers["Location"] = blob_url
+                raise urllib.error.HTTPError(
+                    req.full_url, 302, "Found", headers, io.BytesIO(b"")
+                )
+
+        class FakeBlobResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"Post phase completed successfully.\n"
+
+        def fake_blob_urlopen(req, timeout=60):  # noqa: ARG002
+            seen_blob_reqs.append(req)
+            return FakeBlobResponse()
+
+        log = vcr.fetch_job_log(
+            "warmstash/testing-faster-github-action-cache",
+            12345,
+            token="ghs_supersecret",
+            sleep_secs=0,
+            api_opener=FakeApiOpener(),
+            blob_urlopen=fake_blob_urlopen,
+        )
+        self.assertEqual(log, "Post phase completed successfully.\n")
+        self.assertEqual(len(seen_api_reqs), 1)
+        self.assertEqual(seen_api_reqs[0].get_header("Authorization"), "Bearer ghs_supersecret")
+        self.assertEqual(len(seen_blob_reqs), 1)
+        self.assertEqual(seen_blob_reqs[0].full_url, blob_url)
+        self.assertFalse(seen_blob_reqs[0].has_header("Authorization"))
+        self.assertFalse(seen_blob_reqs[0].has_header("X-github-api-version"))
+
+    def test_fetch_job_log_403_fails_fast_without_leaking_token(self) -> None:
+        attempts = 0
+        token = "ghs_do_not_leak"
+
+        class FakeApiOpener:
+            def open(self, req, timeout=30):  # noqa: ARG002
+                nonlocal attempts
+                attempts += 1
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    403,
+                    "Forbidden",
+                    email.message.Message(),
+                    io.BytesIO(b'{"message":"Resource not accessible by integration"}'),
+                )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            vcr.fetch_job_log(
+                "warmstash/testing-faster-github-action-cache",
+                99,
+                token=token,
+                retries=5,
+                sleep_secs=0,
+                api_opener=FakeApiOpener(),
+            )
+        self.assertEqual(attempts, 1)
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 403 from github-api", msg)
+        self.assertIn("Resource not accessible by integration", msg)
+        self.assertNotIn(token, msg)
+
+    def test_fetch_job_log_retries_transient_404(self) -> None:
+        attempts = 0
+        blob_url = "https://productionresultssa4.blob.core.windows.net/actions-results/log.txt"
+
+        class FakeApiOpener:
+            def open(self, req, timeout=30):  # noqa: ARG002
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise urllib.error.HTTPError(
+                        req.full_url,
+                        404,
+                        "Not Found",
+                        email.message.Message(),
+                        io.BytesIO(b"BlobNotFound"),
+                    )
+                headers = email.message.Message()
+                headers["Location"] = blob_url
+                raise urllib.error.HTTPError(
+                    req.full_url, 302, "Found", headers, io.BytesIO(b"")
+                )
+
+        class FakeBlobResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"ok-on-retry"
+
+        log = vcr.fetch_job_log(
+            "warmstash/testing-faster-github-action-cache",
+            77,
+            token="ghs_tok",
+            retries=3,
+            sleep_secs=0,
+            api_opener=FakeApiOpener(),
+            blob_urlopen=lambda req, timeout=60: FakeBlobResponse(),
+        )
+        self.assertEqual(attempts, 2)
+        self.assertEqual(log, "ok-on-retry")
 
 
 if __name__ == "__main__":
