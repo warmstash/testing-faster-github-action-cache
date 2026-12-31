@@ -26,6 +26,26 @@ on:
         required: false
         type: string
         default: ""
+      warmstashd_version:
+        description: "Optional warmstashd version pin (defaults to 'latest')"
+        required: false
+        type: string
+        default: "latest"
+      warmstashd_channel:
+        description: "Release channel when warmstashd_version is 'latest' (stable, canary, lts)"
+        required: false
+        type: string
+        default: "stable"
+      verify_cache_invariants:
+        description: "Fail immediately on cache hit/restore-key or fuse fallback regressions"
+        required: false
+        type: boolean
+        default: false
+      xray_artifact_name:
+        description: "Optional override for uploaded X-Ray artifact name (avoids conflicts in workflow_call runs)"
+        required: false
+        type: string
+        default: ""
       litellm_sha:
         description: "Pinned BerriAI/litellm commit SHA"
         required: false
@@ -42,6 +62,75 @@ on:
           - files
       target_cpu:
         description: "Optional CPU Model name substring pin for apples-to-apples runs (e.g. 'Xeon(R) 6975P-C'); non-matching runners fail fast before checkout/cache"
+        required: false
+        type: string
+        default: ""
+      run_baseline_stock:
+        description: "Run Baseline Stock (no plugin cache)"
+        required: false
+        type: boolean
+        default: true
+      run_baseline_tuned:
+        description: "Run Baseline Tuned (actions/cache plugin-cache)"
+        required: false
+        type: boolean
+        default: true
+      run_warmstash:
+        description: "Run WarmStash (warmstash/cache@v1)"
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      phase:
+        description: "Benchmark phase (cold, warm-clean, warm-incremental)"
+        required: true
+        type: string
+      cache_key:
+        description: "Primary cache key"
+        required: true
+        type: string
+      restore_prefix:
+        description: "Restore key prefix"
+        required: true
+        type: string
+      server_url:
+        description: "Optional WarmStash server URL override"
+        required: false
+        type: string
+        default: ""
+      warmstashd_version:
+        description: "Optional warmstashd version pin (defaults to 'latest')"
+        required: false
+        type: string
+        default: "latest"
+      warmstashd_channel:
+        description: "Release channel when warmstashd_version is 'latest' (stable, canary, lts)"
+        required: false
+        type: string
+        default: "stable"
+      verify_cache_invariants:
+        description: "Fail immediately on cache hit/restore-key or fuse fallback regressions"
+        required: false
+        type: boolean
+        default: false
+      xray_artifact_name:
+        description: "Optional override for uploaded X-Ray artifact name"
+        required: false
+        type: string
+        default: ""
+      litellm_sha:
+        description: "Pinned BerriAI/litellm commit SHA"
+        required: false
+        type: string
+        default: "d38c0f18b5ce9e50dcdd5bb6e49b72ee788e509a"
+      warmstash_mtime_mode:
+        description: "WarmStash Git mtime normalization mode (off, clean-dirs, files)"
+        required: false
+        type: string
+        default: "off"
+      target_cpu:
+        description: "Optional CPU Model name substring pin for apples-to-apples runs"
         required: false
         type: string
         default: ""
@@ -81,7 +170,7 @@ jobs:
         id: xray
         uses: warmstash/xray@v1
         with:
-          artifact-name: xray-${{ github.job }}
+          artifact-name: ${{ inputs.xray_artifact_name || format('xray-{0}', github.job) }}
           artifact-retention-days: 14
           upload-report: true
 
@@ -157,7 +246,7 @@ jobs:
         id: xray
         uses: warmstash/xray@v1
         with:
-          artifact-name: xray-${{ github.job }}
+          artifact-name: ${{ inputs.xray_artifact_name || format('xray-{0}', github.job) }}
           artifact-retention-days: 14
           upload-report: true
 
@@ -247,7 +336,7 @@ jobs:
         id: xray
         uses: warmstash/xray@v1
         with:
-          artifact-name: xray-${{ github.job }}
+          artifact-name: ${{ inputs.xray_artifact_name || format('xray-{0}', github.job) }}
           artifact-retention-days: 14
           upload-report: true
 
@@ -300,6 +389,8 @@ jobs:
         uses: warmstash/cache@v1
         with:
           server-url: ${{ inputs.server_url }}
+          warmstashd-version: ${{ inputs.warmstashd_version }}
+          warmstashd-channel: ${{ inputs.warmstashd_channel }}
           cache: terraform
           working-directory: litellm/litellm/deploy/terraform/litellm/aws
           export-envs: true
@@ -314,6 +405,44 @@ jobs:
             "exact_match=${{ steps.warmstash-cache.outputs.exact-match }}" \
             "restored_key=${{ steps.warmstash-cache.outputs.restored-key }}" || true
           echo "warmstash cache-hit=${{ steps.warmstash-cache.outputs.cache-hit }} exact-match=${{ steps.warmstash-cache.outputs.exact-match }} restored-key=${{ steps.warmstash-cache.outputs.restored-key }}"
+
+      - name: Verify cache invariants
+        if: ${{ inputs.verify_cache_invariants }}
+        env:
+          PHASE: ${{ inputs.phase }}
+          RESTORE_PREFIX: ${{ inputs.restore_prefix }}
+          CACHE_HIT: ${{ steps.warmstash-cache.outputs.cache-hit }}
+          EXACT_MATCH: ${{ steps.warmstash-cache.outputs.exact-match }}
+          RESTORED_KEY: ${{ steps.warmstash-cache.outputs.restored-key }}
+        run: |
+          set -euo pipefail
+          if grep -q 'fuse\.warmstash' /proc/mounts; then
+            echo "::error::Detected fuse.warmstash fallback mount in /proc/mounts"
+            grep 'fuse\.warmstash' /proc/mounts || true
+            exit 1
+          fi
+          if [ "${PHASE}" = "warm-clean" ]; then
+            if [ "${CACHE_HIT}" != "true" ] || [ "${EXACT_MATCH}" != "true" ]; then
+              echo "::error::warm-clean expected cache-hit=true and exact-match=true (got hit=${CACHE_HIT}, exact=${EXACT_MATCH})"
+              exit 1
+            fi
+          elif [ "${PHASE}" = "warm-incremental" ]; then
+            expected="${RESTORE_PREFIX}seed"
+            expected_build="build-${expected}"
+            matched="false"
+            IFS=',' read -r -a parts <<< "${RESTORED_KEY}"
+            for raw in "${parts[@]}"; do
+              key="$(printf '%s' "${raw}" | tr -d '[:space:]')"
+              if [ "${key}" = "${expected}" ] || [ "${key}" = "${expected_build}" ]; then
+                matched="true"
+                break
+              fi
+            done
+            if [ "${matched}" != "true" ]; then
+              echo "::error::warm-incremental expected restored-key containing '${expected}' or '${expected_build}' (got '${RESTORED_KEY}')"
+              exit 1
+            fi
+          fi
 
       - name: Terraform init & validate (AWS)
         run: |

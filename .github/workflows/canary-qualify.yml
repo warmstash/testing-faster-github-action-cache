@@ -1,0 +1,600 @@
+name: Canary Benchmark Qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      warmstashd_version:
+        description: "Optional warmstashd release tag (e.g. v0.1.47); defaults to active channels.canary"
+        required: false
+        type: string
+        default: ""
+      promote_canary:
+        description: "Promote warmstashd_version to canary via OIDC after all 24 benchmark jobs pass"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: canary-qualify-${{ inputs.warmstashd_version || 'active' }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve Candidate Version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      run_prefix: ${{ steps.resolve.outputs.run_prefix }}
+    steps:
+      - name: Resolve and validate release tag
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.warmstashd_version }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION}"
+          if [ -z "${VERSION}" ]; then
+            MANIFEST="$(curl -sSf "https://releases.warmstash.com/channels/v1.json")"
+            VERSION="$(python3 -c 'import json,sys; print((json.loads(sys.stdin.read()).get("channels") or {}).get("canary") or "")' <<< "${MANIFEST}")"
+          fi
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid warmstashd version '${VERSION}'. Expected vMAJOR.MINOR.PATCH (with optional -prerelease suffix)."
+            exit 1
+          fi
+          curl -sSf "https://releases.warmstash.com/${VERSION}/release.json" >/dev/null
+          VER_SLUG="${VERSION//./-}"
+          RUN_PREFIX="cq-${VER_SLUG}-${RUN_ID}"
+          {
+            echo "version=${VERSION}"
+            echo "run_prefix=${RUN_PREFIX}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved candidate version=${VERSION} run_prefix=${RUN_PREFIX}"
+
+  # Wave 1: 4 heavier ecosystems run concurrently right after resolve.
+  tauri-cold:
+    name: tauri-cold
+    needs: resolve
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-tauri-linux.yml # zizmor: ignore[self-repository]
+    with:
+      phase: cold
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-tauri-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-tauri-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-tauri-cold
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  tauri-warm-clean:
+    name: tauri-warm-clean
+    needs: [resolve, tauri-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-tauri-linux.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-clean
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-tauri-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-tauri-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-tauri-warm-clean
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  tauri-warm-incremental:
+    name: tauri-warm-incremental
+    needs: [resolve, tauri-warm-clean]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-tauri-linux.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-incremental
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-tauri-inc1
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-tauri-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-tauri-warm-incremental
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  shadcn-cold:
+    name: shadcn-cold
+    needs: resolve
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-ts-shadcn.yml # zizmor: ignore[self-repository]
+    with:
+      phase: cold
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-shadcn-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-shadcn-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-shadcn-cold
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  shadcn-warm-clean:
+    name: shadcn-warm-clean
+    needs: [resolve, shadcn-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-ts-shadcn.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-clean
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-shadcn-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-shadcn-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-shadcn-warm-clean
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  shadcn-warm-incremental:
+    name: shadcn-warm-incremental
+    needs: [resolve, shadcn-warm-clean]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-ts-shadcn.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-incremental
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-shadcn-inc1
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-shadcn-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-shadcn-warm-incremental
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  llama-cold:
+    name: llama-cold
+    needs: resolve
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-cpp-llama.yml # zizmor: ignore[self-repository]
+    with:
+      phase: cold
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-llama-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-llama-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-llama-cold
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  llama-warm-clean:
+    name: llama-warm-clean
+    needs: [resolve, llama-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-cpp-llama.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-clean
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-llama-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-llama-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-llama-warm-clean
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  llama-warm-incremental:
+    name: llama-warm-incremental
+    needs: [resolve, llama-warm-clean]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-cpp-llama.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-incremental
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-llama-inc1
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-llama-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-llama-warm-incremental
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  prometheus-cold:
+    name: prometheus-cold
+    needs: resolve
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-go-prometheus.yml # zizmor: ignore[self-repository]
+    with:
+      phase: cold
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-prometheus-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-prometheus-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-prometheus-cold
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  prometheus-warm-clean:
+    name: prometheus-warm-clean
+    needs: [resolve, prometheus-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-go-prometheus.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-clean
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-prometheus-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-prometheus-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-prometheus-warm-clean
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  prometheus-warm-incremental:
+    name: prometheus-warm-incremental
+    needs: [resolve, prometheus-warm-clean]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-go-prometheus.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-incremental
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-prometheus-inc1
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-prometheus-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-prometheus-warm-incremental
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  # Wave 2: 4 faster ecosystems start after prometheus-cold so at most 4 cold seeds
+  # commit concurrently against TENANT_WRITE_RATE_LIMITER while finishing inside shadcn's wall time.
+  caddy-cold:
+    name: caddy-cold
+    needs: [resolve, prometheus-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-go-caddy.yml # zizmor: ignore[self-repository]
+    with:
+      phase: cold
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-caddy-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-caddy-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-caddy-cold
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  caddy-warm-clean:
+    name: caddy-warm-clean
+    needs: [resolve, caddy-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-go-caddy.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-clean
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-caddy-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-caddy-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-caddy-warm-clean
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  caddy-warm-incremental:
+    name: caddy-warm-incremental
+    needs: [resolve, caddy-warm-clean]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-go-caddy.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-incremental
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-caddy-inc1
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-caddy-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-caddy-warm-incremental
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  gradle-cold:
+    name: gradle-cold
+    needs: [resolve, prometheus-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-jvm-gradle.yml # zizmor: ignore[self-repository]
+    with:
+      phase: cold
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-gradle-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-gradle-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-gradle-cold
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  gradle-warm-clean:
+    name: gradle-warm-clean
+    needs: [resolve, gradle-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-jvm-gradle.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-clean
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-gradle-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-gradle-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-gradle-warm-clean
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  gradle-warm-incremental:
+    name: gradle-warm-incremental
+    needs: [resolve, gradle-warm-clean]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-jvm-gradle.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-incremental
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-gradle-inc1
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-gradle-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-gradle-warm-incremental
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  uv-cold:
+    name: uv-cold
+    needs: [resolve, prometheus-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-python-uv.yml # zizmor: ignore[self-repository]
+    with:
+      phase: cold
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-uv-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-uv-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-uv-cold
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  uv-warm-clean:
+    name: uv-warm-clean
+    needs: [resolve, uv-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-python-uv.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-clean
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-uv-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-uv-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-uv-warm-clean
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  uv-warm-incremental:
+    name: uv-warm-incremental
+    needs: [resolve, uv-warm-clean]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-python-uv.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-incremental
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-uv-inc1
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-uv-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-uv-warm-incremental
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  terraform-cold:
+    name: terraform-cold
+    needs: [resolve, prometheus-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-terraform.yml # zizmor: ignore[self-repository]
+    with:
+      phase: cold
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-terraform-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-terraform-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-terraform-cold
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  terraform-warm-clean:
+    name: terraform-warm-clean
+    needs: [resolve, terraform-cold]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-terraform.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-clean
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-terraform-seed
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-terraform-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-terraform-warm-clean
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  terraform-warm-incremental:
+    name: terraform-warm-incremental
+    needs: [resolve, terraform-warm-clean]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/bench-terraform.yml # zizmor: ignore[self-repository]
+    with:
+      phase: warm-incremental
+      cache_key: ${{ needs.resolve.outputs.run_prefix }}-terraform-inc1
+      restore_prefix: ${{ needs.resolve.outputs.run_prefix }}-terraform-
+      warmstashd_version: ${{ needs.resolve.outputs.version }}
+      warmstashd_channel: canary
+      verify_cache_invariants: true
+      xray_artifact_name: xray-${{ needs.resolve.outputs.run_prefix }}-terraform-warm-incremental
+      run_baseline_stock: false
+      run_baseline_tuned: false
+      run_warmstash: true
+
+  verify-and-promote:
+    name: Verify Logs & Promote Canary
+    needs:
+      - resolve
+      - tauri-warm-incremental
+      - shadcn-warm-incremental
+      - llama-warm-incremental
+      - prometheus-warm-incremental
+      - caddy-warm-incremental
+      - gradle-warm-incremental
+      - uv-warm-incremental
+      - terraform-warm-incremental
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    timeout-minutes: 10
+    steps:
+      - name: Checkout verification scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify all 24 benchmark jobs and logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          EXPECTED_VERSION: ${{ needs.resolve.outputs.version }}
+          RUN_PREFIX: ${{ needs.resolve.outputs.run_prefix }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_canary_run.py \
+            --repo "${REPO}" \
+            --run-id "${RUN_ID}" \
+            --expected-version "${EXPECTED_VERSION}" \
+            --run-prefix "${RUN_PREFIX}"
+
+      - name: Promote candidate to canary via OIDC
+        if: inputs.promote_canary == true && github.ref == 'refs/heads/main'
+        env:
+          TARGET_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TARGET_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid warmstashd_version '${TARGET_VERSION}'"
+            exit 1
+          fi
+          RELEASE_JSON="$(curl -sSf "https://releases.warmstash.com/${TARGET_VERSION}/release.json")"
+          PAYLOAD="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(json.dumps({"version":d["version"],"targets":d["targets"],"set_canary":True,"set_stable_if_empty":False,"start_rollout":True}))' <<< "${RELEASE_JSON}")"
+          OIDC_JSON="$(curl -sSf -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=warmstash.com%2Fdaemon-release-register")"
+          OIDC_JWT="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])' <<< "${OIDC_JSON}")"
+          echo "::add-mask::${OIDC_JWT}"
+          curl -sSf -X POST "https://ingest.warmstash.com/v1/internal/daemon-releases/register" \
+            -H "Authorization: Bearer ${OIDC_JWT}" \
+            -H "Content-Type: application/json" \
+            --data "${PAYLOAD}"
