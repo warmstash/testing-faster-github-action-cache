@@ -1,0 +1,171 @@
+name: Canary Soak
+
+on:
+  schedule:
+    - cron: "23 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run soak jobs even when canary matches stable"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: canary-soak
+  cancel-in-progress: false
+
+jobs:
+  check-canary:
+    name: Check Active Canary
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    outputs:
+      active: ${{ steps.check.outputs.active }}
+      canary_version: ${{ steps.check.outputs.canary_version }}
+      stable_version: ${{ steps.check.outputs.stable_version }}
+    steps:
+      - name: Check releases.warmstash.com channels/v1.json
+        id: check
+        env:
+          FORCE_RUN: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          MANIFEST="$(curl -sSf "https://releases.warmstash.com/channels/v1.json")"
+          python3 - "$MANIFEST" <<'PY'
+          import json, os, sys
+          data = json.loads(sys.argv[1])
+          channels = data.get("channels") or {}
+          canary = str(channels.get("canary") or "").strip()
+          stable = str(channels.get("stable") or "").strip()
+          force = os.environ.get("FORCE_RUN", "").lower() == "true"
+          active = force or (bool(canary) and canary != stable)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"active={'true' if active else 'false'}\n")
+              out.write(f"canary_version={canary}\n")
+              out.write(f"stable_version={stable}\n")
+          print(f"canary={canary} stable={stable} force={force} active={active}")
+          PY
+
+  soak-linux-x64:
+    name: Canary Soak (linux-x64 single path)
+    needs: check-canary
+    if: needs.check-canary.outputs.active == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: WarmStash Cache (canary)
+        id: cache
+        uses: warmstash/cache@v1 # zizmor: ignore[unpinned-uses]
+        with:
+          warmstashd-channel: canary
+          path: .canary-soak-x64
+          key: canary-soak-x64-${{ github.run_id }}
+          restore-keys: canary-soak-x64-
+
+      - name: Exercise cache mount and delta commit
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          RUN_ID: ${{ github.run_id }}
+          CANARY_VERSION: ${{ needs.check-canary.outputs.canary_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p .canary-soak-x64
+          if [ ! -s .canary-soak-x64/base.bin ]; then
+            dd if=/dev/zero of=.canary-soak-x64/base.bin bs=1024 count=256 status=none
+          fi
+          printf 'run_id=%s canary=%s\n' "$RUN_ID" "$CANARY_VERSION" > .canary-soak-x64/run.txt
+          echo "soak-linux-x64 cache-hit=${CACHE_HIT} canary=${CANARY_VERSION}"
+
+  soak-linux-x64-multi:
+    name: Canary Soak (linux-x64 multi-path)
+    needs: check-canary
+    if: needs.check-canary.outputs.active == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: WarmStash Cache (canary multi-path)
+        id: cache
+        uses: warmstash/cache@v1 # zizmor: ignore[unpinned-uses]
+        with:
+          warmstashd-channel: canary
+          path: |
+            .canary-soak-multi-a
+            .canary-soak-multi-b
+          key: canary-soak-multi-${{ github.run_id }}
+          restore-keys: canary-soak-multi-
+
+      - name: Exercise multi-mount cache and delta commit
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          RUN_ID: ${{ github.run_id }}
+          CANARY_VERSION: ${{ needs.check-canary.outputs.canary_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p .canary-soak-multi-a .canary-soak-multi-b
+          if [ ! -s .canary-soak-multi-a/base.bin ]; then
+            dd if=/dev/zero of=.canary-soak-multi-a/base.bin bs=1024 count=128 status=none
+          fi
+          if [ ! -s .canary-soak-multi-b/base.bin ]; then
+            dd if=/dev/zero of=.canary-soak-multi-b/base.bin bs=1024 count=128 status=none
+          fi
+          printf 'run_id=%s canary=%s part=a\n' "$RUN_ID" "$CANARY_VERSION" > .canary-soak-multi-a/run.txt
+          printf 'run_id=%s canary=%s part=b\n' "$RUN_ID" "$CANARY_VERSION" > .canary-soak-multi-b/run.txt
+          echo "soak-linux-x64-multi cache-hit=${CACHE_HIT} canary=${CANARY_VERSION}"
+
+  soak-linux-x64-readonly:
+    name: Canary Soak (linux-x64 readonly restore)
+    needs: [check-canary, soak-linux-x64]
+    if: always() && needs.check-canary.outputs.active == 'true' && needs.soak-linux-x64.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: WarmStash Cache (canary readonly)
+        id: cache
+        uses: warmstash/cache@v1 # zizmor: ignore[unpinned-uses]
+        with:
+          warmstashd-channel: canary
+          readonly: true
+          path: .canary-soak-x64
+          key: canary-soak-x64-${{ github.run_id }}
+          restore-keys: canary-soak-x64-
+
+      - name: Verify restored readonly cache payload
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          RUN_ID: ${{ github.run_id }}
+          CANARY_VERSION: ${{ needs.check-canary.outputs.canary_version }}
+        run: |
+          set -euo pipefail
+          test "${CACHE_HIT}" = "true"
+          test -s .canary-soak-x64/base.bin
+          grep -q "run_id=${RUN_ID}" .canary-soak-x64/run.txt
+          echo "soak-linux-x64-readonly cache-hit=${CACHE_HIT} canary=${CANARY_VERSION} $(cat .canary-soak-x64/run.txt)"
